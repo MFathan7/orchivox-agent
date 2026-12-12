@@ -739,6 +739,7 @@ export class TaskBoard {
         timeout_seconds: z.number().positive().max(60).default(30),
       }),
       readOnly: true,
+      concurrency: "shared",
       execute: async (args, context) => {
         const request = args as { ids?: string[]; wait_for: "any" | "all"; timeout_seconds: number };
         const deadline = new AbortController();

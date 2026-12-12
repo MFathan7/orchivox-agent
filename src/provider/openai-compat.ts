@@ -472,6 +472,8 @@ export class OpenAICompatProvider implements LLMProvider {
             code: "tool_arguments_parse_error",
             message: `tool call "${draft.name || `call_${index}`}" sent invalid JSON arguments`,
             recoverable: true,
+            tool_call_id: draft.id,
+            ...(draft.name ? { tool_name: draft.name } : {}),
           };
           continue;
         }

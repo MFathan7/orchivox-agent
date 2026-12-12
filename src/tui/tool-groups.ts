@@ -27,6 +27,142 @@ const SEARCH_TOOLS = new Set([
 ]);
 
 const COMMAND_TOOLS = new Set(["shell", "bash", "run_sandbox_script", "execute"]);
+const EDIT_GROUP_TOOLS = new Set(["hash_edit", "replace_text", "write_file", "apply_unified_patch"]);
+
+export interface ToolCallGroup {
+  key: string;
+  kind: "same_tool" | "exploration";
+  calls: ChatToolCallView[];
+}
+
+export interface ToolGroupMetrics {
+  durationMs?: number;
+  additions: number;
+  deletions: number;
+  hasDiffStats: boolean;
+  doneCount: number;
+  runningCount: number;
+  errorCount: number;
+}
+
+function isObservationCall(call: ChatToolCallView): boolean {
+  return (READ_TOOLS.has(call.name) || SEARCH_TOOLS.has(call.name)) && !call.command && !call.diff;
+}
+
+/** Stable grouping key for consecutive same-kind tool calls in transcript TreeViews. */
+export function toolGroupKey(call: ChatToolCallView): string | undefined {
+  if (call.name === "spawn_subagents" || call.name === "task_wait") return undefined;
+  if (call.name === "read_file" || call.name === "grep_search" || call.name === "glob_files") {
+    return call.name;
+  }
+  if (EDIT_GROUP_TOOLS.has(call.name)) return "edit_file";
+  if (call.name === "create_file" || call.name === "delete_file" || call.name === "move_file") {
+    return call.name;
+  }
+  if (COMMAND_TOOLS.has(call.name)) return "command";
+  return call.name;
+}
+
+/**
+ * Groups consecutive same-type tool calls into expandable TreeView groups.
+ * When `combineExploration` is true, mixed read/search runs merge into a single `exploration` group.
+ */
+export function groupConsecutiveToolCalls(
+  calls: ChatToolCallView[],
+  options: { combineExploration?: boolean } = {},
+): ToolCallGroup[] {
+  const groups: ToolCallGroup[] = [];
+  const combineExploration = options.combineExploration === true;
+  let index = 0;
+
+  while (index < calls.length) {
+    if (combineExploration && isObservationCall(calls[index])) {
+      const obsCalls: ChatToolCallView[] = [];
+      while (index < calls.length && isObservationCall(calls[index])) {
+        obsCalls.push(calls[index]);
+        index += 1;
+      }
+      const firstKey = toolGroupKey(obsCalls[0]);
+      const allSameKey =
+        firstKey !== undefined && obsCalls.every((item) => toolGroupKey(item) === firstKey);
+      groups.push(
+        allSameKey
+          ? { key: firstKey, kind: "same_tool", calls: obsCalls }
+          : { key: "exploration", kind: "exploration", calls: obsCalls },
+      );
+      continue;
+    }
+
+    const call = calls[index];
+    const key = toolGroupKey(call);
+    if (key === undefined) {
+      groups.push({ key: call.name, kind: "same_tool", calls: [call] });
+      index += 1;
+      continue;
+    }
+
+    const batch: ChatToolCallView[] = [call];
+    index += 1;
+    while (
+      index < calls.length &&
+      !(combineExploration && isObservationCall(calls[index])) &&
+      toolGroupKey(calls[index]) === key
+    ) {
+      batch.push(calls[index]);
+      index += 1;
+    }
+    groups.push({ key, kind: "same_tool", calls: batch });
+  }
+
+  return groups;
+}
+
+export function aggregateGroupStatus(calls: ChatToolCallView[]): ChatToolCallView["status"] {
+  if (calls.some((call) => call.status === "running")) return "running";
+  if (calls.some((call) => call.status === "error")) return "error";
+  if (calls.some((call) => call.status === "unavailable")) return "unavailable";
+  if (calls.some((call) => call.status === "cancelled")) return "cancelled";
+  if (calls.some((call) => call.status === "partial")) return "partial";
+  if (calls.length > 0 && calls.every((call) => call.status === "empty")) return "empty";
+  if (calls.length > 0 && calls.every((call) => call.status === "ok" || call.status === "empty")) return "ok";
+  return undefined;
+}
+
+export function aggregateGroupMetrics(calls: ChatToolCallView[]): ToolGroupMetrics {
+  let durationSum = 0;
+  let hasDuration = false;
+  let additions = 0;
+  let deletions = 0;
+  let hasDiffStats = false;
+  let doneCount = 0;
+  let runningCount = 0;
+  let errorCount = 0;
+
+  for (const call of calls) {
+    if (call.durationMs !== undefined) {
+      durationSum += call.durationMs;
+      hasDuration = true;
+    }
+    if (call.diff?.additions !== undefined || call.diff?.deletions !== undefined) {
+      additions += call.diff.additions ?? 0;
+      deletions += call.diff.deletions ?? 0;
+      hasDiffStats = true;
+    }
+    if (call.status === "ok" || call.status === "empty") doneCount += 1;
+    else if (call.status === "running") runningCount += 1;
+    else if (call.status === "error" || call.status === "unavailable") errorCount += 1;
+  }
+
+  return {
+    durationMs: hasDuration ? durationSum : undefined,
+    additions,
+    deletions,
+    hasDiffStats,
+    doneCount,
+    runningCount,
+    errorCount,
+  };
+}
 
 export function observationRuns(calls: ChatToolCallView[]): ChatToolCallView[][] {
   const runs: ChatToolCallView[][] = [];

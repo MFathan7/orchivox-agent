@@ -390,6 +390,8 @@ export class AnthropicCompatProvider implements LLMProvider {
                     code: "tool_arguments_parse_error",
                     message: `tool call "${state.name}" sent invalid JSON arguments`,
                     recoverable: true,
+                    tool_call_id: state.id,
+                    ...(state.name ? { tool_name: state.name } : {}),
                   };
                 } else {
                   yield { type: "tool_call_ready", id: state.id, name: state.name, arguments: toolArguments };

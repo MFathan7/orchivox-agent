@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { z } from "zod";
 
 import { freezeDebugEnabled, logFreeze } from "../agent/freeze-debug";
@@ -23,22 +24,120 @@ export interface ToolExecutionContext {
 
 export type ToolConcurrency = "shared" | "exclusive";
 
+export interface ToolResourceAccess {
+  reads?: readonly string[];
+  writes?: readonly string[];
+  broadRead?: boolean;
+}
+
 export interface AgentTool<TSchema extends z.ZodTypeAny = z.ZodTypeAny, TOutput extends ToolExecutionOutput = ToolExecutionOutput> {
   readonly name: string;
   readonly description: string;
   readonly parameters: TSchema;
   readonly parametersJsonSchema?: JsonSchemaObject;
   readonly readOnly: boolean;
+  /** Allows the tool in PLAN mode even when `readOnly` is conservative. */
+  readonly allowInPlan?: boolean;
+  /** Resolve relative workspace path arguments against worker worktrees. Defaults to true for local tools. */
+  readonly resolveWorkspaceArgs?: boolean;
   readonly enabled?: () => boolean;
   readonly concurrency?: ToolConcurrency | ((args: Record<string, unknown>) => ToolConcurrency);
+  readonly resourceAccess?: (args: Record<string, unknown>, root: string) => ToolResourceAccess;
   execute(args: z.infer<TSchema>, context?: ToolExecutionContext): Promise<TOutput> | TOutput;
+}
+
+const SINGLE_FILE_WRITE_TOOLS = new Set([
+  "hash_edit",
+  "replace_text",
+  "create_file",
+  "delete_file",
+  "apply_unified_patch",
+  "edit_notebook_cell",
+  "ast_edit",
+]);
+
+const SINGLE_FILE_READ_TOOLS = new Set([
+  "read_file",
+  "read_skeleton",
+  "read_document",
+  "read_notebook",
+  "read_archive",
+  "read_database",
+  "inspect_image",
+  "json_query",
+]);
+
+const BROAD_READ_TOOLS = new Set([
+  "glob_files",
+  "grep_search",
+  "ast_search",
+  "code_find",
+  "git_inspect",
+  "diagnostics_check",
+  "repo_map",
+  "repo_architecture_map",
+  "lsp_workspace_symbols",
+  "lsp_hover_type",
+  "lsp_definition",
+  "lsp_references",
+  "lsp_code_actions",
+  "lsp_preview_file_rename",
+  "symbol_impact_analysis",
+]);
+
+function normalizeLockPath(raw: unknown, root: string): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const full = resolve(root, trimmed);
+  return process.platform === "win32" ? full.toLowerCase() : full;
+}
+
+export function resolveToolResourceAccess(
+  tool: AgentTool | undefined,
+  name: string,
+  args: Record<string, unknown>,
+  root: string,
+): ToolResourceAccess {
+  if (tool?.resourceAccess) {
+    try {
+      return tool.resourceAccess(args, root);
+    } catch {
+      return {};
+    }
+  }
+  const canonical = tool?.name ?? name;
+  if (SINGLE_FILE_WRITE_TOOLS.has(canonical)) {
+    const target = normalizeLockPath(args.filePath ?? args.path, root);
+    return target ? { writes: [target] } : {};
+  }
+  if (canonical === "write_plan") {
+    const planTarget = typeof args.path === "string" && args.path.trim().length > 0 ? args.path.trim() : "__default_plan__";
+    const target = normalizeLockPath(planTarget, root);
+    return target ? { writes: [target] } : {};
+  }
+  if (canonical === "move_file") {
+    const source = normalizeLockPath(args.sourcePath, root);
+    const dest = normalizeLockPath(args.destinationPath, root);
+    if (source && dest) return { writes: source === dest ? [source] : [source, dest] };
+    return {};
+  }
+  if (SINGLE_FILE_READ_TOOLS.has(canonical)) {
+    const target = normalizeLockPath(args.filePath ?? args.path ?? args.imagePath, root);
+    return target ? { reads: [target] } : {};
+  }
+  if (BROAD_READ_TOOLS.has(canonical)) {
+    return { broadRead: true };
+  }
+  return {};
 }
 
 export function resolveToolConcurrency(tool: AgentTool | undefined, args: Record<string, unknown>): ToolConcurrency {
   try {
     const policy = tool?.concurrency;
     if (typeof policy !== "function") return policy ?? "exclusive";
-    const parsed = tool!.parameters.safeParse(resolveWorkspaceArguments(args));
+    const resolvedArgs = tool?.resolveWorkspaceArgs === false ? args : resolveWorkspaceArguments(args);
+    const parsed = tool!.parameters.safeParse(resolvedArgs);
     if (!parsed.success || !parsed.data || typeof parsed.data !== "object" || Array.isArray(parsed.data)) return "exclusive";
     return policy(parsed.data as Record<string, unknown>) === "shared" ? "shared" : "exclusive";
   } catch {
@@ -54,7 +153,7 @@ export interface PermissionDecision {
 
 export interface IToolPermissionChecker {
   check(
-    tool: { name: string; readOnly: boolean },
+    tool: { name: string; readOnly: boolean; allowInPlan?: boolean },
     mode: AgentMode,
     args?: Record<string, unknown>,
     rules?: readonly ToolRulePattern[],
@@ -64,12 +163,12 @@ export interface IToolPermissionChecker {
 
 export class ToolPermissionManager implements IToolPermissionChecker {
   check(
-    tool: { name: string; readOnly: boolean },
+    tool: { name: string; readOnly: boolean; allowInPlan?: boolean },
     mode: AgentMode,
     _args?: Record<string, unknown>,
     _rules?: readonly ToolRulePattern[],
   ): PermissionDecision {
-    if (mode === "plan" && !tool.readOnly && tool.name !== "write_plan" && tool.name !== "spawn_subagents") {
+    if (mode === "plan" && !tool.readOnly && !tool.allowInPlan && tool.name !== "write_plan" && tool.name !== "spawn_subagents") {
       return {
         allowed: false,
         reason: `tool "${tool.name}" changes files or state, and plan mode only allows read-only tools`,
@@ -154,12 +253,19 @@ export class ToolRegistry {
       description: tool.description,
       parameters: tool.parametersJsonSchema ?? toolParametersToJsonSchema(tool.parameters),
       strict: false,
-      metadata: { concurrency: typeof tool.concurrency === "function" ? "per-call" : tool.concurrency ?? "exclusive" },
+      metadata: {
+        concurrency: typeof tool.concurrency === "function" ? "per-call" : tool.concurrency ?? "exclusive",
+        ...(tool.allowInPlan !== undefined ? { allowInPlan: tool.allowInPlan } : {}),
+      },
     }));
   }
 
   concurrencyFor(call: ToolCall): ToolConcurrency {
     return resolveToolConcurrency(this.get(call.name), call.arguments);
+  }
+
+  resourceAccessFor(call: ToolCall, workspaceRoot = currentTurnContext()?.workspaceRoot ?? process.cwd()): ToolResourceAccess {
+    return resolveToolResourceAccess(this.get(call.name), call.name, call.arguments ?? {}, workspaceRoot);
   }
 
   async authorize(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<PermissionDecision> {
@@ -200,9 +306,10 @@ export class ToolRegistry {
     }
 
     const rawArgs = (call.arguments ?? {}) as Record<string, unknown>;
-    // Resolve path arguments against the worker workspace, but let permission
-    // rules match the path the model wrote.
-    const args = resolveWorkspaceArguments(rawArgs);
+    // Resolve path arguments against the worker workspace for local tools,
+    // while permission rules match the path the model wrote. MCP/remote tools
+    // opt out so their remote or virtual path arguments stay verbatim.
+    const args = tool.resolveWorkspaceArgs === false ? rawArgs : resolveWorkspaceArguments(rawArgs);
     let decision: PermissionDecision;
     try { decision = await this.permissions.check(tool, mode, rawArgs, permissionRules, signal); }
     catch (error) { return finish({ status: signal?.aborted ? "cancelled" : "error", code: "permission_check_failed", text: error instanceof Error ? error.message : String(error) }); }
@@ -224,7 +331,8 @@ export class ToolRegistry {
     try {
       const turn = currentTurnContext();
       let usageReported = false;
-      const execute = () => tool.execute(resolveWorkspaceArguments(parsed.data), { signal, onProgress: (progress) => {
+      const resolvedExecArgs = tool.resolveWorkspaceArgs === false ? parsed.data : resolveWorkspaceArguments(parsed.data);
+      const execute = () => tool.execute(resolvedExecArgs, { signal, onProgress: (progress) => {
         if (acceptingProgress && !signal?.aborted) turn?.onToolProgress?.({ id: call.id, name: tool.name, progress });
       } });
       const rawContent = await (turn ? runWithTurnContext({ ...turn, signal, onToolUsage: (usage) => { usageReported = true; turn.onToolUsage?.(usage); } }, execute) : execute());

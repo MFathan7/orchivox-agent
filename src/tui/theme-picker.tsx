@@ -3,6 +3,7 @@ import { Box, Text, useInput, useStdin } from "ink";
 import { UI_LAYOUTS, type UiLayout } from "../types/ui-layout";
 import type { ChatEntryView } from "./app";
 import { LAYOUT_PRESETS } from "./layout";
+import { subscribeRawInput } from "./key-normalize";
 import { isMouseSequence, parseMouseWheel } from "./mouse";
 import { rowContent } from "./rows";
 import { displayWidth, fitDisplayText, wrapText } from "./text-wrap";
@@ -34,7 +35,10 @@ const LAYOUT_SAMPLE_WITH_TOOL: ChatEntryView[] = [
   LAYOUT_SAMPLE[0],
   {
     ...LAYOUT_SAMPLE[1],
-    toolCalls: [{ name: "read_file", filePath: "src/index.ts", status: "ok", argumentsSummary: "" }],
+    toolCalls: [
+      { name: "read_file", filePath: "src/index.ts", status: "ok", argumentsSummary: "" },
+      { name: "read_file", filePath: "src/tui/layout.ts", status: "ok", argumentsSummary: "" },
+    ],
   },
 ];
 const NO_EXPANDED_GROUPS = new Set<string>();
@@ -79,15 +83,17 @@ export function ThemePicker(props: ThemePickerProps): React.ReactElement {
     const setIndex = layoutTab ? setLayoutIndex : setColorIndex;
     setIndex((index) => Math.max(0, Math.min(count - 1, index + delta)));
   }, [layoutTab, count]);
-  const { stdin } = useStdin();
+  const { stdin, internal_eventEmitter } = useStdin();
   React.useEffect(() => {
-    const listener = (data: Buffer | string) => {
-      const delta = parseMouseWheel(String(data));
-      if (delta) move(-delta);
-    };
-    stdin.on("data", listener);
-    return () => { stdin.off("data", listener); };
-  }, [stdin, move]);
+    return subscribeRawInput(
+      internal_eventEmitter as Parameters<typeof subscribeRawInput>[0],
+      stdin as Parameters<typeof subscribeRawInput>[1],
+      (data) => {
+        const delta = parseMouseWheel(data);
+        if (delta) move(-delta);
+      },
+    );
+  }, [internal_eventEmitter, stdin, move]);
   useInput((input, key) => {
     if (isMouseSequence(input)) return;
     if (key.escape) props.onCancel();
@@ -131,7 +137,7 @@ export function ThemePicker(props: ThemePickerProps): React.ReactElement {
       <Text color={previewRows > 1 ? theme.muted : preview.text} backgroundColor={previewRows === 1 ? preview.background : undefined} wrap="truncate">{line(`Preview · ${preview.label}`)}</Text>
       {previewRows > 1 ? <Box flexDirection="column">
         <Text color={preview.text} backgroundColor={preview.background} wrap="truncate">{line("Answer: Updated the button style.")}</Text>
-        <Text color={preview.muted} backgroundColor={preview.background} wrap="truncate">{line("Read file · button.tsx · Done")}</Text>
+        <Text color={preview.muted} backgroundColor={preview.background} wrap="truncate">{line("● Read src/button.tsx · 0.04s")}</Text>
         <Text color={preview.selection} backgroundColor={preview.background} bold wrap="truncate">{line("❯ Selected item")}</Text>
         <Text backgroundColor={preview.background} wrap="truncate"><Text color={preview.diff.added}>+ added</Text><Text color={preview.diff.removed}>  - removed</Text></Text>
       </Box> : null}

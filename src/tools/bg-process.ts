@@ -454,6 +454,7 @@ export class BackgroundProcessManager {
           .describe("If true, only returns lines that arrived since the last bg_logs call."),
       }),
       readOnly: true,
+      concurrency: (args) => (args.sinceLastRead ? "exclusive" : "shared"),
       execute: async (args) => {
         const input = args as { processId: string; lines?: number; filterRegex?: string; sinceLastRead?: boolean };
         const result = this.getLogs(input.processId, input);

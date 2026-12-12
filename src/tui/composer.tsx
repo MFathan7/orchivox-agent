@@ -14,9 +14,11 @@ import {
   type TriggerContext,
 } from "./autocomplete";
 import { continueList, displayListLine } from "./list-format";
+import { blendColor, useReasoningSweep } from "./motion";
 import { collapsePastedText, expandPastedText, pastedPlaceholderAfter, pastedPlaceholderBefore, type PastedEntry } from "./paste";
-import { useActiveTheme, type Theme } from "./theme";
+import { MAX_REASONING_RED, useActiveTheme, type Theme } from "./theme";
 import { isInputDebugEnabled, writeInputDebug } from "./input-debug";
+import { subscribeRawInput } from "./key-normalize";
 import { isMouseSequence } from "./mouse";
 import {
   deleteNextWord,
@@ -127,15 +129,17 @@ export interface PromptComposerProps {
   width?: number;
   bordered?: boolean;
   appearance?: { frame: ComposerFrame; marker: string };
+  reasoningHighlight?: { route: string; effort?: string };
   maxRows?: number;
   maxHeight?: number;
   placeholder?: string;
   hint?: string;
-  historyFilePath?: string;
+  historyFilePath?: string | false;
   disabled?: boolean;
   streaming?: boolean;
   onSubmit?: (payload: PromptSubmitPayload) => boolean | void;
   onModeToggle?: () => void;
+  onReasoningStep?: (direction: -1 | 1) => void;
   onOpenHub?: () => void;
   onOpenPalette?: () => void;
   onOpenSessions?: () => void;
@@ -147,21 +151,72 @@ export interface PromptComposerProps {
   onScrollToBottom?: () => void;
 }
 
+function ComposerRule({ width, color, highlight, progress, labelBackground, left = "", right = "" }: {
+  width: number;
+  color: string;
+  highlight: string;
+  progress?: number;
+  labelBackground?: string;
+  left?: string;
+  right?: string;
+}) {
+  const cells = Math.max(0, width - left.length - right.length);
+  if (progress === undefined) return <Text color={color} wrap="truncate">{left}{"─".repeat(cells)}{right}</Text>;
+
+  const band = Math.min(cells, Math.max(4, Math.round(cells / 4)));
+  const head = Math.round(progress * (cells + band - 2)) + 1;
+  const start = Math.max(0, head - band);
+  const end = Math.min(cells, head);
+  const letters = new Map<number, { glyph: string; color: string }>();
+  const boundaries = new Set([0, start, end, cells]);
+  if (labelBackground && cells >= 3) {
+    const center = Math.floor((cells - 1) / 2);
+    const distance = Math.max(0, 1 - progress / 0.5) ** 2;
+    const fadeOut = (1 - progress) / 0.25;
+    const outerOpacity = Math.min(1, progress / 0.2, fadeOut);
+    const centerOpacity = Math.min(1, (progress - 0.12) / 0.21, fadeOut);
+    const positions = [
+      { glyph: "M", column: center - 1 - Math.round((center - 1) * distance), opacity: outerOpacity },
+      { glyph: "A", column: center, opacity: centerOpacity },
+      { glyph: "X", column: center + 1 + Math.round((cells - center - 2) * distance), opacity: outerOpacity },
+    ];
+    for (const { glyph, column, opacity } of positions) {
+      if (opacity <= 0) continue;
+      letters.set(column, { glyph, color: blendColor(labelBackground, highlight, opacity) });
+      boundaries.add(column);
+      boundaries.add(column + 1);
+    }
+  }
+  const columns = [...boundaries].sort((a, b) => a - b);
+  return (
+    <Text color={color} wrap="truncate">
+      {left}
+      {columns.slice(0, -1).map((column, index) => {
+        const letter = letters.get(column);
+        if (letter) return <Text key={column} bold color={letter.color}>{letter.glyph}</Text>;
+        const swept = column >= start && column < end;
+        return <Text key={column} color={swept ? highlight : color}>{(swept ? "━" : "─").repeat(columns[index + 1] - column)}</Text>;
+      })}
+      {right}
+    </Text>
+  );
+}
+
 export class PersistentCommandHistory {
   private history: string[] = [];
-  private readonly filePath: string;
+  private readonly filePath: string | undefined;
   private pointer = -1;
   private currentDraft = "";
 
-  constructor(filePath?: string, repoRoot?: string) {
+  constructor(filePath?: string | false, repoRoot?: string) {
     const root = repoRoot ?? globalThis.process.cwd();
-    this.filePath = filePath ?? resolveProjectState(root).history;
+    this.filePath = filePath === false ? undefined : filePath ?? resolveProjectState(root).history;
     this.loadSync();
   }
 
   loadSync(): void {
     try {
-      if (!existsSync(this.filePath)) return;
+      if (!this.filePath || !existsSync(this.filePath)) return;
       const raw = readFileSync(this.filePath, "utf8");
       const parsed: unknown = JSON.parse(raw);
       if (Array.isArray(parsed)) {
@@ -179,7 +234,7 @@ export class PersistentCommandHistory {
 
   async append(command: string): Promise<void> {
     const trimmed = command.trim();
-    if (!trimmed) return;
+    if (!trimmed || !this.filePath) return;
 
     if (this.history.length > 0 && this.history[this.history.length - 1] === trimmed) {
       this.resetPointer();
@@ -512,6 +567,7 @@ export function PromptComposer(props: PromptComposerProps) {
     streaming = false,
     onSubmit,
     onModeToggle,
+    onReasoningStep,
     onOpenHub,
     onOpenPalette,
     onOpenSessions,
@@ -551,43 +607,19 @@ export function PromptComposer(props: PromptComposerProps) {
   const autocompleteSuppressedRef = React.useRef(false);
 
   React.useEffect(() => {
-    if (process.stdin.isTTY && !process.stdin.isRaw) {
-      try {
-        process.stdin.setRawMode(true);
-      } catch {
-        // Raw mode initialization is best-effort.
-      }
-    }
-    try {
-      process.stdin.resume();
-    } catch {
-      // Stdin resume is best-effort.
-    }
-
-    const emitter = internal_eventEmitter as
-      | { prependListener?: (event: string, listener: (data: Buffer | string) => void) => void; removeListener?: (event: string, listener: (data: Buffer | string) => void) => void }
-      | undefined;
     const inputDebug = isInputDebugEnabled();
-    const onRaw = (data: Buffer | string) => {
-      const str = typeof data === "string" ? data : data.toString("utf8");
-      lastRawInputRef.current = str;
-      if (inputDebug) writeInputDebug(str);
-      if (isShiftEnterSequence(str) || str === "\x1b\r" || str === "\u001b\r" || str === "\x1b\n") {
-        rawNewlineHandledRef.current = Date.now();
-      }
-    };
-    // Ink already forwards stdin through internal_eventEmitter. Attaching the
-    // same handler to stdin as well double-logs every key and can race the
-    // order in which the newline flag is set.
-    if (emitter?.prependListener) {
-      emitter.prependListener("input", onRaw);
-    } else {
-      stdin?.on?.("data", onRaw);
-    }
-    return () => {
-      emitter?.removeListener?.("input", onRaw);
-      stdin?.off?.("data", onRaw);
-    };
+    return subscribeRawInput(
+      internal_eventEmitter as Parameters<typeof subscribeRawInput>[0],
+      stdin as Parameters<typeof subscribeRawInput>[1],
+      (str) => {
+        lastRawInputRef.current = str;
+        if (inputDebug) writeInputDebug(str);
+        if (isShiftEnterSequence(str) || str === "\x1b\r" || str === "\u001b\r" || str === "\x1b\n") {
+          rawNewlineHandledRef.current = Date.now();
+        }
+      },
+      { prepend: true },
+    );
   }, [internal_eventEmitter, stdin]);
 
   React.useEffect(() => {
@@ -765,6 +797,11 @@ export function PromptComposer(props: PromptComposerProps) {
     if (shiftTab) {
       if (autocompleteContext) dismissAutocomplete();
       onModeToggle?.();
+      return;
+    }
+
+    if (onReasoningStep && key.shift && !key.ctrl && !key.meta && (key.upArrow || key.downArrow)) {
+      onReasoningStep(key.upArrow ? 1 : -1);
       return;
     }
 
@@ -1100,13 +1137,17 @@ export function PromptComposer(props: PromptComposerProps) {
 
   const modeStyle = theme.modes[mode] ?? theme.modes.build;
   const { line: activeLine, col: activeCol, lines } = getLineAndColumn(text, cursorPos);
+  const progress = useReasoningSweep(props.reasoningHighlight?.effort, props.reasoningHighlight?.route, !disabled);
 
   const marker = props.appearance?.marker ?? "❯ ";
   const frame = props.appearance?.frame ?? (props.bordered === false ? "none" : "box");
   const boxed = frame === "box";
   const bottomRule = frame === "rules";
   const topRule = bottomRule || frame === "top-rule";
-  const rule = topRule ? "─".repeat(width ?? 80) : "";
+  const promptWidth = width ?? 80;
+  const sweep = progress < 1 && promptWidth >= 6 ? progress : undefined;
+  const boxedRules = boxed && width !== undefined && props.reasoningHighlight !== undefined;
+  const ruleProps = { width: promptWidth, color: modeStyle.primary, highlight: MAX_REASONING_RED[theme.appearance] };
   const markerWidth = displayWidth(marker);
   const maxPrefixWidth = lines.length > 1 ? String(lines.length).length + 3 : markerWidth;
   const borderRows = boxed ? 2 : Number(topRule) + Number(bottomRule);
@@ -1125,7 +1166,8 @@ export function PromptComposer(props: PromptComposerProps) {
           : (width ?? 80) < 110
             ? "Shift+Tab · / commands · @ files · Enter send"
             : "Shift+Tab mode · / commands · @ files · $ skills · Enter send · Shift+Enter newline (Ctrl+J)");
-  const hintRows = wrapText(hintText, Math.max(1, (width ?? 80) - 2)).length;
+  const hintLines = wrapText(hintText, Math.max(1, promptWidth - 2));
+  const hintRows = hintLines.length;
   const composerChrome = attachmentRows + borderRows + hintRows;
   const popupVisible = autocompleteItems.length > 0 && autocompleteContext !== null;
   const popupRoom = (props.maxHeight ?? Infinity) - composerChrome - 1;
@@ -1189,11 +1231,15 @@ export function PromptComposer(props: PromptComposerProps) {
         </Box>
       ) : null}
 
-      {topRule ? <Text color={modeStyle.primary} wrap="truncate">{rule}</Text> : null}
+      {boxedRules ? (
+        <ComposerRule {...ruleProps} progress={sweep} labelBackground={theme.background} left="┌" right="┐" />
+      ) : topRule ? <ComposerRule {...ruleProps} progress={sweep} labelBackground={theme.background} /> : null}
       <Box
         flexDirection="column"
         borderStyle={boxed ? "single" : undefined}
         borderColor={modeStyle.primary}
+        borderTop={!boxedRules}
+        borderBottom={!boxedRules}
         paddingX={1}
       >
         {text.length === 0 ? (
@@ -1245,12 +1291,17 @@ export function PromptComposer(props: PromptComposerProps) {
           })
         )}
       </Box>
-      {bottomRule ? <Text color={modeStyle.primary} wrap="truncate">{rule}</Text> : null}
+      {boxedRules ? (
+        <ComposerRule {...ruleProps} progress={sweep === undefined ? undefined : 1 - sweep} left="└" right="┘" />
+      ) : bottomRule ? <ComposerRule {...ruleProps} progress={sweep === undefined ? undefined : 1 - sweep} /> : null}
 
       <Box paddingX={1}>
-        <Text color={theme.muted}>
-          {hintText}
-        </Text>
+        {frame === "none" && sweep !== undefined ? (
+          <Box flexDirection="column">
+            <ComposerRule {...ruleProps} width={promptWidth - 2} progress={sweep} labelBackground={theme.background} />
+            {hintLines.slice(1).map((line, index) => <Text key={index} color={theme.muted}>{line}</Text>)}
+          </Box>
+        ) : <Text color={theme.muted}>{hintText}</Text>}
       </Box>
     </Box>
   );

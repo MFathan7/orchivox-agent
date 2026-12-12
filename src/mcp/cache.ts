@@ -5,9 +5,22 @@ import { z } from "zod";
 import type { McpServerConfig } from "../config/loader";
 import { ToolOutputSchema, type ToolOutput } from "../types/tool-output";
 
+export const McpToolAnnotationsSchema = z.object({
+  title: z.string().optional(),
+  readOnlyHint: z.boolean().optional(),
+  destructiveHint: z.boolean().optional(),
+  idempotentHint: z.boolean().optional(),
+  openWorldHint: z.boolean().optional(),
+}).passthrough();
+
 export const McpToolInfoSchema = z.object({
-  name: z.string().min(1), description: z.string().optional(), inputSchema: z.record(z.string(), z.unknown()),
-  outputSchema: z.record(z.string(), z.unknown()).optional(), execution: z.object({ taskSupport: z.string().optional() }).optional(),
+  name: z.string().min(1),
+  title: z.string().optional(),
+  description: z.string().optional(),
+  inputSchema: z.record(z.string(), z.unknown()).default({ type: "object", properties: {} }),
+  outputSchema: z.record(z.string(), z.unknown()).optional(),
+  annotations: McpToolAnnotationsSchema.optional(),
+  execution: z.object({ taskSupport: z.string().optional() }).optional(),
 });
 export type McpToolInfo = z.infer<typeof McpToolInfoSchema>;
 const CacheSchema = z.object({
@@ -25,7 +38,8 @@ export function catalogHash(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(canonical(value))).digest("hex");
 }
 export function mcpCacheIdentity(scope: string, name: string, config: McpServerConfig): string {
-  return catalogHash([scope, name, config.transport, config.url, config.command, config.args, config.env, config.headers, config.oauth]);
+  return catalogHash([scope, name, config.transport, config.url, config.command, config.args, config.env, config.headers, config.oauth,
+    ...(config.cwd === undefined ? [] : [config.cwd])]);
 }
 export class McpCatalogCache {
   private readonly records = new Map<string, McpCacheRecord>();

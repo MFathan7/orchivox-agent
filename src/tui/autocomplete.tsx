@@ -135,6 +135,26 @@ let cachedFiles: CacheEntry<string[]> | undefined;
 let cachedSymbols: CacheEntry<AutocompleteItem[]> | undefined;
 let cachedCommands: CacheEntry<AutocompleteItem[]> | undefined;
 let cachedSkills: (CacheEntry<AutocompleteItem[]> & { root: string }) | undefined;
+let pluginCommandsCache: Array<{
+  name: string;
+  description: string;
+  requiresArgs?: boolean;
+  pluginName: string;
+}> = [];
+let pluginAgentsCache: Array<{
+  name: string;
+  description: string;
+  roleModel?: string;
+}> = [];
+
+export function setPluginAutocompleteData(data: {
+  commands: Array<{ name: string; description: string; requiresArgs?: boolean; pluginName: string }>;
+  agents: Array<{ name: string; description: string; roleModel?: string }>;
+}): void {
+  pluginCommandsCache = [...data.commands];
+  pluginAgentsCache = [...data.agents];
+  cachedCommands = undefined;
+}
 
 const CACHE_TTL_FILES_MS = 10_000;
 const CACHE_TTL_SYMBOLS_MS = 30_000;
@@ -347,6 +367,21 @@ export async function fetchSlashCommands(repoRoot?: string): Promise<Autocomplet
     // If loading fails, keep builtin commands.
   }
 
+  for (const cmd of pluginCommandsCache) {
+    const label = cmd.name.startsWith("/") ? cmd.name : `/${cmd.name}`;
+    if (items.some((existing) => existing.label === label)) continue;
+    items.push({
+      id: `plugin-cmd:${cmd.pluginName}:${label}`,
+      trigger: "command",
+      label,
+      insertText: `${label} `,
+      detail: `plugin:${cmd.pluginName}`,
+      description: cmd.description || `Command from plugin ${cmd.pluginName}`,
+      kind: "custom-command",
+      requiresArgs: cmd.requiresArgs ?? false,
+    });
+  }
+
   cachedCommands = { data: items, timestamp: now };
   return items;
 }
@@ -356,7 +391,7 @@ export async function fetchSpecialistAgents(repoRoot?: string): Promise<Autocomp
   const registry = new SpecialistAgentRegistry({ repoRoot: root });
   try {
     const list = await registry.listAgents();
-    return list.map((agent) => ({
+    const items: AutocompleteItem[] = list.map((agent) => ({
       id: `agent:${agent.name}`,
       trigger: "file",
       label: agent.name,
@@ -365,6 +400,21 @@ export async function fetchSpecialistAgents(repoRoot?: string): Promise<Autocomp
       detail: agent.roleModel ? `(${agent.roleModel})` : undefined,
       description: agent.description,
     }));
+    const known = new Set(items.map((entry) => entry.label.toLowerCase()));
+    for (const pluginAgent of pluginAgentsCache) {
+      if (known.has(pluginAgent.name.toLowerCase())) continue;
+      known.add(pluginAgent.name.toLowerCase());
+      items.push({
+        id: `plugin-agent:${pluginAgent.name}`,
+        trigger: "file",
+        label: pluginAgent.name,
+        insertText: `@${pluginAgent.name} `,
+        kind: "agent",
+        detail: pluginAgent.roleModel ? `(${pluginAgent.roleModel})` : "plugin",
+        description: pluginAgent.description,
+      });
+    }
+    return items;
   } catch {
     return [];
   }

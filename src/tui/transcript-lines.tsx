@@ -1,15 +1,21 @@
 import { toolOutputWithReferences } from "../tools/result";
 import React from "react";
-import { Box, Text } from "ink";
+import { Text } from "ink";
 
 import { toolDisplay } from "../agent/tool-display";
 import { DEFAULT_UI_LAYOUT, type UiLayout } from "../types/ui-layout";
-import { activitySummary, groupToolCalls, observationRuns, subagentWaitGroups } from "./tool-groups";
+import {
+  aggregateGroupMetrics,
+  aggregateGroupStatus,
+  groupConsecutiveToolCalls,
+  subagentWaitGroups,
+  type ToolCallGroup,
+} from "./tool-groups";
 import type { ChatEntryView, ChatToolCallView } from "./app";
 import { diffPreviewRows, diffRows, formatThinkingDuration } from "./diff-view";
 import { formatBytes, formatTokenCount, formatReplyDate } from "./format";
 import { hashlinePanelParts, parseHashlineOutput } from "./hashline-format";
-import { LAYOUT_PRESETS, type DiffStyle, type TranscriptStyle } from "./layout";
+import { LAYOUT_PRESETS, type DiffStyle, type ToolTranscriptStyle, type TranscriptStyle } from "./layout";
 import { markdownRows } from "./markdown";
 import { fitPanelParts, type PanelPart } from "./panel";
 import type { RenderRow } from "./rows";
@@ -128,11 +134,6 @@ function dividerLine(label: string, width: number): string {
   return `${"─".repeat(left)}${center}${"─".repeat(remaining - left)}`;
 }
 
-function statusIcon(status: ChatToolCallView["status"]): string {
-  if (status === "running") return "●";
-  return "○";
-}
-
 function statusColor(status: ChatToolCallView["status"], theme: Theme): string {
   if (status === "running") return theme.badge.running;
   if (status === "error" || status === "unavailable") return theme.status.error;
@@ -182,6 +183,446 @@ function transcriptDiff(
     : diffPreviewRows(diff.oldText, diff.newText, width, theme, undefined, undefined, style);
 }
 
+function statusBadgeText(
+  status: ChatToolCallView["status"],
+  toolStyle: ToolTranscriptStyle,
+): string | undefined {
+  const lower = toolStyle === "pi";
+  if (status === "running") return lower ? "running" : "Running";
+  if (status === "error") return lower ? "error" : "Error";
+  if (status === "cancelled") return lower ? "cancelled" : "Cancelled";
+  if (status === "unavailable") return lower ? "unavailable" : "Unavailable";
+  if (status === "partial") return lower ? "partial" : "Partial";
+  return undefined;
+}
+
+function claudeToolName(call: ChatToolCallView, action: "edit" | "create" | "delete" | "move", isCommand: boolean, isEdit: boolean): string {
+  if (isCommand) return "Bash";
+  if (call.name === "read_file") return "Read";
+  if (call.name === "grep_search") return "Grep";
+  if (call.name === "glob_files") return "Glob";
+  if (call.name === "web_search") return "WebSearch";
+  if (call.name === "web_fetch") return "WebFetch";
+  if (call.name === "spawn_subagents") return "Agent";
+  if (call.name === "task_wait") return "Wait";
+  if (isEdit) {
+    if (action === "create") return "Write";
+    if (action === "delete") return "Delete";
+    if (action === "move") return "Move";
+    return "Edit";
+  }
+  return call.label ?? toolDisplay(call.name).label;
+}
+
+function toolMetadata(call: ChatToolCallView): {
+  isCommand: boolean;
+  isEdit: boolean;
+  action: "edit" | "create" | "delete" | "move";
+  command: string;
+  target: string;
+  diff?: ChatToolCallView["diff"];
+  output?: string;
+  failed: boolean;
+} {
+  const failed = call.status === "error" || call.status === "unavailable" || call.status === "cancelled";
+  const output = PATH_ONLY_TOOLS.has(call.name) && !failed
+    ? undefined
+    : toolOutputWithReferences(call.output, call.outcome);
+  const isCommand = COMMAND_TOOL_NAMES.has(call.name) || Boolean(call.command);
+  const isEdit = EDIT_TOOL_NAMES.has(call.name) || Boolean(call.diff);
+  const action = editAction(call);
+  const diff = call.diff && action !== "move" && displayableDiff(call.diff.oldText, call.diff.newText)
+    ? call.diff
+    : undefined;
+  const command = isCommand ? (call.command ?? call.detail ?? "") : "";
+  const rawTarget = call.filePath
+    ?? call.detail
+    ?? (call.name === "task_wait" ? call.workerIds?.join(", ") : undefined)
+    ?? (call.argumentsSummary ? call.argumentsSummary : undefined)
+    ?? "";
+  const target = isCommand ? "" : singleLine(rawTarget);
+  return { isCommand, isEdit, action, command, target, diff, output, failed };
+}
+
+function formatSingleToolTitle(
+  call: ChatToolCallView,
+  toolStyle: ToolTranscriptStyle,
+  status: ChatToolCallView["status"],
+): { title: string; inlineCommand: boolean } {
+  const { isCommand, isEdit, action, command, target } = toolMetadata(call);
+  const running = status === "running";
+  const singleCmd = command && !/[\r\n]/.test(command) ? expandTabs(command) : "";
+
+  if (toolStyle === "claude") {
+    const name = claudeToolName(call, action, isCommand, isEdit);
+    const arg = isCommand ? singleCmd : target;
+    return { title: arg ? `${name}(${arg})` : name, inlineCommand: Boolean(singleCmd) };
+  }
+
+  if (toolStyle === "pi") {
+    if (isCommand) {
+      return {
+        title: singleCmd ? `$ ${singleCmd}` : "$ command",
+        inlineCommand: Boolean(singleCmd),
+      };
+    }
+    if (call.name === "read_file") return { title: `read${target ? ` ${target}` : " file"}`, inlineCommand: false };
+    if (call.name === "grep_search") return { title: `grep${target ? ` ${target}` : " code"}`, inlineCommand: false };
+    if (call.name === "glob_files") return { title: `find${target ? ` ${target}` : " files"}`, inlineCommand: false };
+    if (isEdit) return { title: `${action}${target ? ` ${target}` : " file"}`, inlineCommand: false };
+    const base = (call.label ?? toolDisplay(call.name).label).toLowerCase();
+    return { title: target ? `${base} ${target}` : base, inlineCommand: false };
+  }
+
+  if (toolStyle === "codex") {
+    if (isCommand) {
+      return {
+        title: `${running ? "Running" : "Ran"}${singleCmd ? ` ${singleCmd}` : " command"}`,
+        inlineCommand: Boolean(singleCmd),
+      };
+    }
+    if (call.name === "read_file") return { title: `${running ? "Reading" : "Read"}${target ? ` ${target}` : " file"}`, inlineCommand: false };
+    if (call.name === "grep_search") return { title: `${running ? "Searching" : "Searched"}${target ? ` ${target}` : " code"}`, inlineCommand: false };
+    if (call.name === "glob_files") return { title: `${running ? "Listing" : "Listed"}${target ? ` ${target}` : " files"}`, inlineCommand: false };
+    if (isEdit) {
+      const verb = action === "create"
+        ? (running ? "Creating" : "Created")
+        : action === "delete"
+          ? (running ? "Deleting" : "Deleted")
+          : action === "move"
+            ? (running ? "Moving" : "Moved")
+            : (running ? "Editing" : "Edited");
+      return { title: `${verb}${target ? ` ${target}` : " file"}`, inlineCommand: false };
+    }
+    const base = call.label ?? toolDisplay(call.name).label;
+    return { title: target ? `${base} ${target}` : base, inlineCommand: false };
+  }
+
+  // "tree" (Orchivox default)
+  if (isCommand) {
+    return {
+      title: singleCmd ? `${running ? "Running" : "Run"} $ ${singleCmd}` : `${running ? "Running" : "Run"} command`,
+      inlineCommand: Boolean(singleCmd),
+    };
+  }
+  if (call.name === "read_file") return { title: `${running ? "Reading" : "Read"}${target ? ` ${target}` : " file"}`, inlineCommand: false };
+  if (call.name === "grep_search") return { title: `${running ? "Searching" : "Search"}${target ? ` ${target}` : " code"}`, inlineCommand: false };
+  if (call.name === "glob_files") return { title: `${running ? "Finding" : "Find"}${target ? ` ${target}` : " files"}`, inlineCommand: false };
+  if (isEdit) {
+    const verb = editActionLabel(action);
+    return { title: `${verb}${target ? ` ${target}` : " file"}`, inlineCommand: false };
+  }
+  const base = call.label ?? toolDisplay(call.name).label;
+  return { title: target ? `${base} ${target}` : base, inlineCommand: false };
+}
+
+function formatGroupHeader(
+  group: ToolCallGroup,
+  status: ChatToolCallView["status"],
+  toolStyle: ToolTranscriptStyle,
+): string {
+  const n = group.calls.length;
+  const running = status === "running";
+  if (group.kind === "exploration") {
+    return running ? "Exploring" : "Explored";
+  }
+
+  const key = group.key;
+  if (toolStyle === "claude") {
+    if (key === "read_file") return `Read(${n} files)`;
+    if (key === "grep_search") return `Grep(${n} queries)`;
+    if (key === "glob_files") return `Glob(${n} patterns)`;
+    if (key === "edit_file") return `Edit(${n} files)`;
+    if (key === "create_file") return `Write(${n} files)`;
+    if (key === "delete_file") return `Delete(${n} files)`;
+    if (key === "move_file") return `Move(${n} files)`;
+    if (key === "command") return `Bash(${n} commands)`;
+    const label = group.calls[0]?.label ?? toolDisplay(group.calls[0]?.name ?? key).label;
+    return `${label}(${n})`;
+  }
+
+  if (toolStyle === "pi") {
+    if (key === "read_file") return `read ${n} files`;
+    if (key === "grep_search") return `grep ${n} queries`;
+    if (key === "glob_files") return `find ${n} patterns`;
+    if (key === "edit_file") return `edit ${n} files`;
+    if (key === "create_file") return `create ${n} files`;
+    if (key === "delete_file") return `delete ${n} files`;
+    if (key === "move_file") return `move ${n} files`;
+    if (key === "command") return `$ ${n} commands`;
+    const label = (group.calls[0]?.label ?? toolDisplay(group.calls[0]?.name ?? key).label).toLowerCase();
+    return `${label} (${n})`;
+  }
+
+  if (toolStyle === "codex") {
+    if (key === "read_file") return `${running ? "Reading" : "Read"} ${n} files`;
+    if (key === "grep_search") return `${running ? "Searching" : "Searched"} ${n} queries`;
+    if (key === "glob_files") return `${running ? "Listing" : "Listed"} ${n} patterns`;
+    if (key === "edit_file") return `${running ? "Editing" : "Edited"} ${n} files`;
+    if (key === "create_file") return `${running ? "Creating" : "Created"} ${n} files`;
+    if (key === "delete_file") return `${running ? "Deleting" : "Deleted"} ${n} files`;
+    if (key === "move_file") return `${running ? "Moving" : "Moved"} ${n} files`;
+    if (key === "command") return `${running ? "Running" : "Ran"} ${n} commands`;
+    const label = group.calls[0]?.label ?? toolDisplay(group.calls[0]?.name ?? key).label;
+    return `${label} (${n})`;
+  }
+
+  // "tree" (Orchivox)
+  if (key === "read_file") return `${running ? "Reading" : "Read"} ${n} files`;
+  if (key === "grep_search") return `${running ? "Searching" : "Search"} ${n} queries`;
+  if (key === "glob_files") return `Find files (${n})`;
+  if (key === "edit_file") return `${running ? "Editing" : "Edit"} ${n} files`;
+  if (key === "create_file") return `${running ? "Creating" : "Create"} ${n} files`;
+  if (key === "delete_file") return `${running ? "Deleting" : "Delete"} ${n} files`;
+  if (key === "move_file") return `${running ? "Moving" : "Move"} ${n} files`;
+  if (key === "command") return `${running ? "Running" : "Run"} ${n} commands`;
+  const label = group.calls[0]?.label ?? toolDisplay(group.calls[0]?.name ?? key).label;
+  return `${label} (${n})`;
+}
+
+function explorationShortVerb(call: ChatToolCallView): string {
+  if (call.name === "read_file") return "Read";
+  if (call.name === "grep_search") return "Search";
+  if (call.name === "glob_files") return "Find";
+  return call.label ?? toolDisplay(call.name).label;
+}
+
+function formatChildLabel(call: ChatToolCallView, kind: ToolCallGroup["kind"]): string {
+  const { isCommand, command, target } = toolMetadata(call);
+  if (kind === "exploration") {
+    const verb = explorationShortVerb(call);
+    return target ? `${verb} ${target}` : verb;
+  }
+  if (isCommand) {
+    return command ? `$ ${singleLine(expandTabs(command))}` : "$ command";
+  }
+  return target || call.label || toolDisplay(call.name).label;
+}
+
+function toolIconParts(
+  toolStyle: ToolTranscriptStyle,
+  status: ChatToolCallView["status"],
+  statusTint: string,
+  theme: Theme,
+  pulse: boolean,
+  animateTools: boolean | undefined,
+): PanelPart[] {
+  if (toolStyle === "pi") return [];
+  const glyph = toolStyle === "codex" ? "• " : "● ";
+  if (pulse) {
+    return [{
+      text: glyph,
+      node: <PulsingDot text={glyph} color={statusTint} bold />,
+      color: statusTint,
+    }];
+  }
+  if (status === "running" && animateTools !== false && toolStyle === "tree") {
+    return [{
+      text: glyph,
+      node: <Spinner active color={statusTint} />,
+      color: statusTint,
+    }];
+  }
+  const color = status === "running" || status === "error" || status === "unavailable" || status === "ok" || status === "partial"
+    ? statusTint
+    : theme.muted;
+  return [{
+    text: glyph,
+    node: <Text color={color} bold>{glyph}</Text>,
+    color,
+  }];
+}
+
+function buildSuffixParts(
+  theme: Theme,
+  options: {
+    additions?: number;
+    deletions?: number;
+    durationMs?: number;
+    lspStatus?: string;
+  },
+): PanelPart[] {
+  const parts: PanelPart[] = [];
+  if (options.additions !== undefined || options.deletions !== undefined) {
+    parts.push({
+      text: ` +${options.additions ?? 0}`,
+      node: <Text color={theme.diff.added}> +{options.additions ?? 0}</Text>,
+      color: theme.diff.added,
+    });
+    parts.push({
+      text: ` -${options.deletions ?? 0}`,
+      node: <Text color={theme.diff.removed}> -{options.deletions ?? 0}</Text>,
+      color: theme.diff.removed,
+    });
+  }
+  if (options.durationMs !== undefined) {
+    const formatted = formatThinkingDuration(options.durationMs);
+    parts.push({
+      text: ` · ${formatted}`,
+      node: <Text color={theme.muted}> · {formatted}</Text>,
+      color: theme.muted,
+    });
+  }
+  if (options.lspStatus) {
+    parts.push({
+      text: ` · lsp:${options.lspStatus}`,
+      node: <Text color={theme.muted}> · lsp:{options.lspStatus}</Text>,
+      color: theme.muted,
+    });
+  }
+  return parts;
+}
+
+function renderInlineRow(key: string, parts: PanelPart[], rowWidth: number, theme: Theme): TranscriptRow {
+  return {
+    key,
+    node: (
+      <Text wrap="truncate" color={theme.text}>
+        {fitPanelParts(parts, Math.max(1, rowWidth)).parts.map((part, index) => (
+          <React.Fragment key={index}>
+            {part.node ?? <Text color={part.color}>{part.text}</Text>}
+          </React.Fragment>
+        ))}
+      </Text>
+    ),
+  };
+}
+
+function prefixedSubRows(
+  subRows: TranscriptRow[],
+  firstPrefix: string,
+  restPrefix: string,
+  theme: Theme,
+  keyPrefix: string,
+): TranscriptRow[] {
+  return subRows.map((row, index) => {
+    const prefix = index === 0 ? firstPrefix : restPrefix;
+    return {
+      ...row,
+      key: `${keyPrefix}-${index}`,
+      node: (
+        <Text wrap="truncate">
+          <Text color={theme.muted}>{prefix}</Text>
+          {row.node}
+        </Text>
+      ),
+    };
+  });
+}
+
+function appendToolDetails(
+  call: ChatToolCallView,
+  bodyWidth: number,
+  collapsed: boolean,
+  theme: Theme,
+  keyPrefix: string,
+  diffExpanded: boolean,
+  style: TranscriptStyle,
+  firstPrefix: string,
+  restPrefix: string,
+): TranscriptRow[] {
+  const meta = toolMetadata(call);
+  const compact = style.tools === "pi" || style.dense === true;
+  const isClaude = style.tools === "claude";
+  const detailRows: TranscriptRow[] = [];
+  const status = call.status;
+  const wrapWidth = Math.max(1, bodyWidth);
+
+  const pushLines = (lines: TranscriptRow[]) => {
+    for (const line of lines) detailRows.push(line);
+  };
+
+  if (meta.command && /[\r\n]/.test(meta.command)) {
+    const cmdRows: TranscriptRow[] = [];
+    wrapPreservingWhitespace(meta.command, Math.max(1, wrapWidth - 2)).forEach((chunk, index) => {
+      const prompt = index === 0 ? "$ " : "  ";
+      cmdRows.push({
+        key: `${keyPrefix}-cmd-${index}`,
+        node: (
+          <Text wrap="truncate">
+            <Text color={theme.accent} bold>{prompt}</Text>
+            <Text color={theme.text}>{chunk}</Text>
+          </Text>
+        ),
+      });
+    });
+    pushLines(cmdRows);
+  }
+
+  if (meta.output) {
+    const compactPreview = compact && !diffExpanded && !collapsed && (status === "running" || status === "ok");
+    const outputTint = status === "error" ? theme.status.error : theme.muted;
+    if (collapsed && !meta.failed) {
+      pushLines([{
+        key: `${keyPrefix}-output-hidden`,
+        node: <Text color={theme.muted} wrap="truncate">output hidden (Ctrl+O to expand)</Text>,
+      }]);
+    } else {
+      const anchored = HASHLINE_TOOL_NAMES.has(call.name)
+        ? parseHashlineOutput(meta.output)
+        : undefined;
+      const rawOutputRows: Array<{ key: string; parts: PanelPart[] }> = [];
+      if (anchored) {
+        hashlinePanelParts(anchored.lines, { panelWidth: wrapWidth, innerPad: 0, theme }).forEach(
+          (parts, index) => {
+            rawOutputRows.push({ key: `${keyPrefix}-output-anchored-${index}`, parts });
+          },
+        );
+        if (anchored.notice) {
+          wrapPreservingWhitespace(anchored.notice, wrapWidth).forEach((line, index) => {
+            rawOutputRows.push({
+              key: `${keyPrefix}-output-notice-${index}`,
+              parts: [{ text: line, color: theme.muted }],
+            });
+          });
+        }
+      } else {
+        wrapPreservingWhitespace(meta.output, wrapWidth).forEach((chunk, rowIndex) => {
+          rawOutputRows.push({
+            key: `${keyPrefix}-output-${rowIndex}`,
+            parts: [{ text: chunk || " ", color: outputTint }],
+          });
+        });
+      }
+      const visible = compactPreview
+        ? status === "running" ? rawOutputRows.slice(-1) : rawOutputRows.slice(0, 1)
+        : isClaude && !diffExpanded && status === "ok"
+          ? rawOutputRows.slice(0, 2)
+          : toolOutputLines(rawOutputRows, status, diffExpanded);
+      const renderedRows = visible.map((row) => renderInlineRow(row.key, row.parts, wrapWidth, theme));
+      const hidden = rawOutputRows.length - visible.length;
+      if (hidden > 0) {
+        const moreText = `… ${hidden} more row${hidden === 1 ? "" : "s"} · Ctrl+O to expand`;
+        const hint = renderInlineRow(`${keyPrefix}-output-more`, [{ text: moreText, color: theme.muted }], wrapWidth, theme);
+        if (status === "running") renderedRows.unshift(hint);
+        else if (status === "error") renderedRows.splice(3, 0, hint);
+        else renderedRows.push(hint);
+      }
+      pushLines(renderedRows);
+    }
+  }
+
+  if (meta.diff) {
+    if (collapsed) {
+      pushLines([{
+        key: `${keyPrefix}-diff-hidden`,
+        node: <Text color={theme.muted} wrap="truncate">diff hidden (Ctrl+O to expand)</Text>,
+      }]);
+    } else {
+      const renderedDiff = transcriptDiff({
+        ...meta.diff,
+        oldLabel: meta.diff.oldLabel ?? `a/${meta.target || "file"}`,
+        newLabel: meta.diff.newLabel ?? `b/${meta.target || "file"}`,
+        unified: true,
+      }, wrapWidth, theme, style.diff, diffExpanded, false);
+      pushLines(renderedDiff.map((row, index) => ({ ...row, key: `${keyPrefix}-diff-${index}` })));
+    }
+  }
+
+  if (detailRows.length === 0) return [];
+  return prefixedSubRows(detailRows, firstPrefix, restPrefix, theme, keyPrefix);
+}
+
 function toolCallRows(
   call: ChatToolCallView,
   width: number,
@@ -189,325 +630,259 @@ function toolCallRows(
   theme: Theme,
   keyPrefix: string,
   diffExpanded: boolean,
-  presentation: { style: TranscriptStyle; live: boolean; nested?: boolean; waits?: ChatToolCallView[]; observations?: ChatToolCallView[] },
+  presentation: { style: TranscriptStyle; live: boolean; nested?: boolean; waits?: ChatToolCallView[] },
 ): TranscriptRow[] {
   const { style } = presentation;
-  const timeline = style.tools === "timeline";
-  const compact = style.dense === true;
+  const toolStyle = style.tools;
+  const safeWidth = Math.max(1, width);
   const rows: TranscriptRow[] = [];
-  const failed = call.status === "error" || call.status === "unavailable" || call.status === "cancelled";
-  const output = PATH_ONLY_TOOLS.has(call.name) && !failed ? undefined : toolOutputWithReferences(call.output, call.outcome);
-  const isCommand = COMMAND_TOOL_NAMES.has(call.name) || Boolean(call.command);
-  const isEdit = EDIT_TOOL_NAMES.has(call.name) || Boolean(call.diff);
-  const action = editAction(call);
-  const diff = call.diff && action !== "move" && displayableDiff(call.diff.oldText, call.diff.newText) ? call.diff : undefined;
-  const label = isCommand
-    ? "Run command"
-    : isEdit
-      ? editActionLabel(action)
-      : call.label ?? toolDisplay(call.name).label;
-  const command = isCommand ? call.command ?? call.detail ?? "" : "";
-  const target = isCommand ? "" : singleLine(call.filePath ?? call.detail ?? (call.name === "task_wait" ? call.workerIds?.join(", ") : undefined) ?? "");
-  const additions = diff?.additions;
-  const deletions = diff?.deletions;
-  const framed = style.tools === "panel" && !presentation.nested && width >= 12;
-  const safeWidth = Math.max(1, width - (framed ? 4 : 0));
-  const innerPad = framed ? 0 : Math.min(2, Math.max(0, safeWidth - 1));
-  const bodyWidth = Math.max(1, safeWidth - innerPad);
+  const meta = toolMetadata(call);
   const status = call.status === "error" || presentation.waits?.some((wait) => wait.status === "error") ? "error"
     : call.status === "running" || presentation.waits?.some((wait) => wait.status === "running") ? "running" : call.status;
   const statusTint = statusColor(status, theme);
-  const pulse = style.pulseMarkers && presentation.live && status === "running";
+  const pulse = style.pulseMarkers === true && presentation.live && status === "running";
+  const { title } = formatSingleToolTitle(call, toolStyle, status);
 
-  const inlineRow = (key: string, parts: PanelPart[], rowWidth = safeWidth): TranscriptRow => ({
-    key,
-    node: (
-      <Text wrap="truncate" color={theme.text}>
-        {fitPanelParts(parts, rowWidth).parts.map((part, index) => (
-          <React.Fragment key={index}>
-            {part.node ?? <Text color={part.color}>{part.text}</Text>}
-          </React.Fragment>
-        ))}
-      </Text>
-    ),
-  });
-  const indentedRows = (rows: RenderRow[], key: string): TranscriptRow[] =>
-    rows.map((row, index) => ({
-      ...row,
-      key: `${key}-${index}`,
-      node: (
-        <Text wrap="truncate">
-          {" ".repeat(innerPad)}
-          {row.node}
-        </Text>
-      ),
-    }));
-
-  const icon = timeline ? "↳" : style.tools === "inline" ? "•" : statusIcon(status);
-  const suffixParts: PanelPart[] = [];
-  if (additions !== undefined || deletions !== undefined) {
-    suffixParts.push({
-      text: ` +${additions ?? 0}`,
-      node: <Text color={theme.diff.added}> +{additions ?? 0}</Text>,
-      color: theme.diff.added,
-    });
-    suffixParts.push({
-      text: ` -${deletions ?? 0}`,
-      node: <Text color={theme.diff.removed}> -{deletions ?? 0}</Text>,
-      color: theme.diff.removed,
-    });
-  }
-  if (call.durationMs !== undefined) {
-    suffixParts.push({
-      text: ` ${formatThinkingDuration(call.durationMs)}`,
-      node: <Text color={theme.muted}> {formatThinkingDuration(call.durationMs)}</Text>,
-      color: theme.muted,
-    });
-  }
-  if (call.lspStatus) {
-    suffixParts.push({
-      text: ` lsp:${call.lspStatus}`,
-      node: <Text color={theme.muted}> lsp:{call.lspStatus}</Text>,
-      color: theme.muted,
-    });
-  }
-
-  const stateLabel = status === "error" ? "Error" : status === "ok" ? "Done" : status === "running" ? "Running" : status === "partial" ? "Partial" : status === "empty" ? "Empty" : status === "cancelled" ? "Cancelled" : status === "unavailable" ? "Unavailable" : "Pending";
-  const headerWidth = Math.max(1, safeWidth - (framed ? 2 : 0));
-  const fittedLabel = fitDisplayText(singleLine(label), Math.max(1, headerWidth - displayWidth(stateLabel) - 5));
-  const header = `${icon} ${fittedLabel} · ${stateLabel}`;
+  const badge = statusBadgeText(status, toolStyle);
+  const compact = toolStyle === "pi" || style.dense === true;
   const progress = compact && status !== "running" ? undefined : call.progress;
   const counter = progress ? `${progress.progress}${progress.total === undefined ? "" : `/${progress.total}`}` : "";
-  const note = compact ? singleLine(progress?.message ?? "") : progress?.message ?? "";
-  const inlineCounter = compact && counter && displayWidth(`${header} · ${counter}`) <= headerWidth;
-  const statusHeader = inlineCounter ? `${header} · ${counter}` : header;
-  const detail = target || ((compact || timeline) && command && !/[\r\n]/.test(command) ? `$ ${expandTabs(command)}` : "");
-  const inlineDetail = style.tools !== "panel" && detail && displayWidth(`${statusHeader} · ${detail}`) <= headerWidth;
-  const displayedHeader = inlineDetail ? `${statusHeader} · ${detail}` : statusHeader;
-  const inlineNote = inlineCounter && note && displayWidth(`${displayedHeader} · ${note}`) <= headerWidth;
-  const headerWithNote = inlineNote ? `${displayedHeader} · ${note}` : displayedHeader;
-  const inlineSuffix = (timeline || compact) && suffixParts.length > 0 &&
-    displayWidth(headerWithNote + suffixParts.map((part) => part.text).join("")) <= headerWidth;
+  const note = compact ? singleLine(progress?.message ?? "") : singleLine(progress?.message ?? "");
 
+  const suffixParts = buildSuffixParts(theme, {
+    additions: meta.diff?.additions,
+    deletions: meta.diff?.deletions,
+    durationMs: call.durationMs,
+    lspStatus: call.lspStatus,
+  });
+
+  const iconParts = toolIconParts(toolStyle, status, statusTint, theme, pulse, style.animateTools);
+  const titleColor = toolStyle === "pi"
+    ? (status === "running" || status === "error" || status === "unavailable" || status === "partial" ? statusTint : theme.accent)
+    : theme.text;
+  const headerParts: PanelPart[] = [
+    ...iconParts,
+    { text: title, node: <Text bold color={titleColor}>{title}</Text>, color: titleColor },
+  ];
+
+  if (badge) {
+    const badgeColor = status === "running" ? theme.muted : statusTint;
+    headerParts.push({
+      text: ` · ${badge}`,
+      node: <Text color={badgeColor}> · {badge}</Text>,
+      color: badgeColor,
+    });
+  }
+  if (counter) {
+    headerParts.push({ text: ` · ${counter}`, color: theme.muted });
+  }
+  if (note) {
+    headerParts.push({ text: ` · ${note}`, color: theme.muted });
+  }
+
+  const baseHeaderWidth = headerParts.reduce((sum, part) => sum + displayWidth(part.text), 0);
+  const suffixWidth = suffixParts.reduce((sum, part) => sum + displayWidth(part.text), 0);
+  const inlineSuffix = suffixParts.length > 0 && baseHeaderWidth + suffixWidth <= safeWidth;
+  if (inlineSuffix) headerParts.push(...suffixParts);
+
+  rows.push(renderInlineRow(keyPrefix, headerParts, safeWidth, theme));
+
+  const firstConnector = toolStyle === "claude" ? "  ⎿  " : toolStyle === "pi" ? "  " : "  └ ";
+  const restConnector = toolStyle === "claude" ? "     " : toolStyle === "pi" ? "  " : "    ";
+  const bodyWidth = Math.max(1, safeWidth - displayWidth(firstConnector));
+
+  if (!inlineSuffix && suffixParts.length > 0) {
+    const leadingText = firstConnector;
+    const parts: PanelPart[] = [{ text: leadingText, color: theme.muted }, ...suffixParts.map((part, index) => {
+      if (index === 0 && part.text.startsWith(" ")) {
+        const trimmed = part.text.trimStart();
+        return trimmed.startsWith("· ")
+          ? { text: trimmed.slice(2), node: <Text color={part.color}>{trimmed.slice(2)}</Text>, color: part.color }
+          : { text: trimmed, node: <Text color={part.color}>{trimmed}</Text>, color: part.color };
+      }
+      return part;
+    })];
+    rows.push(renderInlineRow(`${keyPrefix}-meta`, parts, safeWidth, theme));
+  }
+
+  const detailFirst = rows.length === 1 ? firstConnector : restConnector;
   rows.push(
-    inlineRow(keyPrefix, [
-      {
-        text: `${icon} `,
-        node:
-          pulse ? (
-            <PulsingDot text={`${icon} `} color={statusTint} bold />
-          ) : status === "running" && style.animateTools !== false ? (
-            <Spinner active color={statusTint} />
-          ) : (
-            <Text color={statusTint} bold>{icon} </Text>
-          ),
-        color: statusTint,
-      },
-      { text: fittedLabel, node: <Text bold>{fittedLabel}</Text> },
-      { text: ` · ${stateLabel}`, node: <Text color={status === "running" ? theme.muted : statusTint}> · {stateLabel}</Text>, color: statusTint },
-      ...(inlineCounter ? [{ text: ` · ${counter}`, color: theme.muted }] : []),
-      ...(inlineDetail ? [{ text: ` · ${detail}`, color: theme.text }] : []),
-      ...(inlineNote ? [{ text: ` · ${note}`, color: theme.muted }] : []),
-      ...(inlineSuffix ? suffixParts : []),
-    ], headerWidth),
+    ...appendToolDetails(call, bodyWidth, collapsed, theme, keyPrefix, diffExpanded, style, detailFirst, restConnector),
   );
 
-  if (target && !inlineDetail) {
-    const targetLabel = call.filePath ? "File" : "Target";
-    wrapPreservingWhitespace(`${targetLabel}: ${target}`, bodyWidth).forEach((line, index) => {
-      rows.push(inlineRow(`${keyPrefix}-target-${index}`, [
-        { text: " ".repeat(innerPad) },
-        { text: line, color: theme.text },
-      ]));
+  for (const [index, child] of (presentation.waits ?? []).entries()) {
+    const childKey = `${keyPrefix}-wait-${child.id ?? index}`;
+    const childRows = toolCallRows(child, Math.max(1, safeWidth - 2), collapsed, theme, childKey, diffExpanded, {
+      style, live: presentation.live, nested: true,
     });
+    rows.push(...prefixedSubRows(childRows, "  ", "  ", theme, childKey));
   }
 
-  if (command && !inlineDetail) {
-    wrapPreservingWhitespace(command, Math.max(1, bodyWidth - 2)).forEach(
-      (line, index) => {
-        const prompt = index === 0 ? "$ " : "  ";
-        rows.push(
-          inlineRow(`${keyPrefix}-command-${index}`, [
-            { text: " ".repeat(innerPad) },
-            {
-              text: prompt,
-              node: <Text color={theme.accent} bold>{prompt}</Text>,
-              color: theme.accent,
-            },
-            { text: line, node: <Text color={theme.text}>{line}</Text>, color: theme.text },
-          ]),
-        );
-      },
-    );
-  }
+  return rows;
+}
 
-  const progressDetail = [inlineCounter ? "" : counter, inlineNote ? "" : note].filter(Boolean).join(" · ");
-  if (progressDetail) {
-    wrapPreservingWhitespace(progressDetail, bodyWidth).slice(0, 3).forEach((text, index) => rows.push(inlineRow(`${keyPrefix}-progress-${index}`, [{ text: `${" ".repeat(innerPad)}${text}`, color: theme.muted }])));
-  }
-  if (output) {
-    const compactPreview = compact && !diffExpanded && !collapsed && (status === "running" || status === "ok");
-    if ((!timeline && !compactPreview) || diffExpanded) {
-      if (rows.length > 1 && !style.dense) rows.push(blankRow(`${keyPrefix}-output-gap`));
-      rows.push(inlineRow(`${keyPrefix}-output-label`, [
-        { text: `${" ".repeat(innerPad)}Output`, color: theme.muted },
-      ]));
-    }
-    const outputTint = call.status === "error" ? theme.status.error : theme.muted;
-    if (collapsed && !failed) {
-      const plain = `${" ".repeat(innerPad)}output hidden (Ctrl+O to expand)`;
-      rows.push(
-        inlineRow(`${keyPrefix}-output-hidden`, [
-          { text: plain, node: <Text color={theme.muted}>{plain}</Text>, color: theme.muted },
-        ]),
-      );
+function toolGroupRows(
+  group: ToolCallGroup,
+  width: number,
+  collapsed: boolean,
+  theme: Theme,
+  keyPrefix: string,
+  diffExpanded: boolean,
+  presentation: { style: TranscriptStyle; live: boolean },
+): TranscriptRow[] {
+  const { style } = presentation;
+  const toolStyle = style.tools;
+  const safeWidth = Math.max(1, width);
+  const status = aggregateGroupStatus(group.calls);
+  const metrics = aggregateGroupMetrics(group.calls);
+  const statusTint = statusColor(status, theme);
+  const pulse = style.pulseMarkers === true && presentation.live && status === "running";
+  const headerText = formatGroupHeader(group, status, toolStyle);
+
+  const iconParts = toolIconParts(toolStyle, status, statusTint, theme, pulse, style.animateTools);
+  const titleColor = toolStyle === "pi"
+    ? (status === "running" || status === "error" || status === "unavailable" || status === "partial" ? statusTint : theme.accent)
+    : theme.text;
+  const headerParts: PanelPart[] = [
+    ...iconParts,
+    { text: headerText, node: <Text bold color={titleColor}>{headerText}</Text>, color: titleColor },
+  ];
+
+  if (status === "running") {
+    if (metrics.doneCount > 0 || metrics.errorCount > 0) {
+      const bits: string[] = [];
+      if (metrics.runningCount > 0) bits.push(`${metrics.runningCount} running`);
+      if (metrics.doneCount > 0) bits.push(`${metrics.doneCount} done`);
+      if (metrics.errorCount > 0) bits.push(`${metrics.errorCount} error`);
+      const text = ` · ${bits.join(" · ")}`;
+      headerParts.push({ text, color: theme.muted });
     } else {
-      const anchored = HASHLINE_TOOL_NAMES.has(call.name)
-        ? parseHashlineOutput(output)
-        : undefined;
-      const outputRows: Array<{ key: string; parts: PanelPart[] }> = [];
-      if (anchored) {
-        hashlinePanelParts(anchored.lines, { panelWidth: safeWidth, innerPad, theme }).forEach(
-          (parts, index) => {
-            outputRows.push({ key: `${keyPrefix}-output-anchored-${index}`, parts });
-          },
-        );
-        if (anchored.notice) {
-          wrapPreservingWhitespace(anchored.notice, bodyWidth).forEach((line, index) => {
-            const plain = `${" ".repeat(innerPad)}${line}`;
-            outputRows.push({ key: `${keyPrefix}-output-notice-${index}`, parts: [
-              { text: plain, color: theme.muted },
-            ] });
-          });
-        }
-      } else {
-        wrapPreservingWhitespace(output, bodyWidth).forEach((chunk, rowIndex) => {
-          outputRows.push({ key: `${keyPrefix}-output-${rowIndex}`, parts: [
-            { text: " ".repeat(innerPad) },
-            { text: chunk || " ", color: outputTint },
-          ] });
+      const badge = statusBadgeText("running", toolStyle);
+      headerParts.push({ text: ` · ${badge}`, color: theme.muted });
+    }
+  } else if (status === "error" || status === "unavailable") {
+    const errText = metrics.errorCount > 0
+      ? ` · ${metrics.errorCount} error`
+      : ` · ${statusBadgeText(status, toolStyle)}`;
+    headerParts.push({
+      text: errText,
+      node: <Text color={theme.status.error}>{errText}</Text>,
+      color: theme.status.error,
+    });
+  } else if (status === "cancelled" || status === "partial") {
+    const badge = statusBadgeText(status, toolStyle);
+    if (badge) {
+      headerParts.push({
+        text: ` · ${badge}`,
+        node: <Text color={statusTint}> · {badge}</Text>,
+        color: statusTint,
+      });
+    }
+  }
+
+  const suffixParts = buildSuffixParts(theme, {
+    additions: metrics.hasDiffStats ? metrics.additions : undefined,
+    deletions: metrics.hasDiffStats ? metrics.deletions : undefined,
+    durationMs: metrics.durationMs,
+  });
+
+  const rows: TranscriptRow[] = [
+    renderInlineRow(keyPrefix, [...headerParts, ...suffixParts], safeWidth, theme),
+  ];
+
+  const branchIndent = 5; // "  ├─ " / "  └─ "
+  const childBodyWidth = Math.max(1, safeWidth - branchIndent);
+  const compact = toolStyle === "pi" || style.dense === true;
+
+  group.calls.forEach((child, index) => {
+    const isLast = index === group.calls.length - 1;
+    const branch = isLast ? "  └─ " : "  ├─ ";
+    const rail = isLast ? "     " : "  │  ";
+    const childKey = `${keyPrefix}-child-${child.id ?? index}`;
+    const childMeta = toolMetadata(child);
+    const childFailed = childMeta.failed;
+    const childLabel = formatChildLabel(child, group.kind);
+    const childStatusColor = child.status === "error" || child.status === "unavailable"
+      ? theme.status.error
+      : child.status === "running"
+        ? theme.badge.running
+        : theme.text;
+
+    const childParts: PanelPart[] = [
+      { text: branch, node: <Text color={theme.muted}>{branch}</Text>, color: theme.muted },
+      {
+        text: childLabel,
+        node: <Text color={childFailed ? childStatusColor : theme.text}>{childLabel}</Text>,
+        color: childFailed ? childStatusColor : theme.text,
+      },
+    ];
+
+    if (childMeta.diff && (childMeta.diff.additions !== undefined || childMeta.diff.deletions !== undefined)) {
+      const adds = childMeta.diff.additions ?? 0;
+      const dels = childMeta.diff.deletions ?? 0;
+      childParts.push({
+        text: " (",
+        node: <Text color={theme.muted}> (</Text>,
+        color: theme.muted,
+      });
+      childParts.push({
+        text: `+${adds}`,
+        node: <Text color={theme.diff.added}>+{adds}</Text>,
+        color: theme.diff.added,
+      });
+      childParts.push({
+        text: ` -${dels}`,
+        node: <Text color={theme.diff.removed}> -{dels}</Text>,
+        color: theme.diff.removed,
+      });
+      childParts.push({
+        text: ")",
+        node: <Text color={theme.muted}>)</Text>,
+        color: theme.muted,
+      });
+    }
+
+    if (child.status && child.status !== "ok" && child.status !== "empty") {
+      const badge = statusBadgeText(child.status, toolStyle);
+      if (badge) {
+        const tint = child.status === "running" ? theme.muted : statusColor(child.status, theme);
+        childParts.push({
+          text: ` · ${badge}`,
+          node: <Text color={tint}> · {badge}</Text>,
+          color: tint,
         });
       }
-      const visible = compactPreview
-        ? status === "running" ? outputRows.slice(-1) : outputRows.slice(0, 1)
-        : timeline && !diffExpanded && call.status === "ok"
-          ? outputRows.slice(0, 2)
-          : toolOutputLines(outputRows, call.status, diffExpanded);
-      const visibleRows = visible.map((row) => inlineRow(row.key, row.parts));
-      const hidden = outputRows.length - visible.length;
-      if (hidden > 0) {
-        const plain = `${" ".repeat(innerPad)}… ${hidden} more row${hidden === 1 ? "" : "s"} · Ctrl+O to expand`;
-        const hint = inlineRow(`${keyPrefix}-output-more`, [
-          { text: plain, node: <Text color={theme.muted}>{plain}</Text>, color: theme.muted },
-        ]);
-        if (call.status === "running") visibleRows.unshift(hint);
-        else if (call.status === "error") visibleRows.splice(3, 0, hint);
-        else visibleRows.push(hint);
-      }
-      rows.push(...visibleRows);
     }
-  }
 
-  if (diff) {
-    if (collapsed) {
-      const plain = `${" ".repeat(innerPad)}diff hidden (Ctrl+O to expand)`;
+    const progress = compact && child.status !== "running" ? undefined : child.progress;
+    if (progress) {
+      const counter = `${progress.progress}${progress.total === undefined ? "" : `/${progress.total}`}`;
+      const note = singleLine(progress.message ?? "");
+      const progressText = note ? ` · ${counter} · ${note}` : ` · ${counter}`;
+      childParts.push({ text: progressText, color: theme.muted });
+    }
+
+    rows.push(renderInlineRow(childKey, childParts, safeWidth, theme));
+
+    // Render error message immediately under the failed branch, and full details on Ctrl+O
+    if (childFailed || (diffExpanded && !collapsed)) {
       rows.push(
-        inlineRow(`${keyPrefix}-diff-hidden`, [
-          { text: plain, node: <Text color={theme.muted}>{plain}</Text>, color: theme.muted },
-        ]),
+        ...appendToolDetails(
+          child,
+          childBodyWidth,
+          collapsed,
+          theme,
+          childKey,
+          diffExpanded,
+          style,
+          rail,
+          rail,
+        ),
       );
-    } else {
-      const rendered = transcriptDiff({
-        ...diff,
-        oldLabel: diff.oldLabel ?? `a/${target || "file"}`,
-        newLabel: diff.newLabel ?? `b/${target || "file"}`,
-        unified: true,
-      }, bodyWidth, theme, style.diff, diffExpanded, false);
-      if (rendered.length > 0) {
-        if (rows.length > 1 && !style.dense && !timeline) rows.push(blankRow(`${keyPrefix}-diff-gap`));
-        rows.push(inlineRow(`${keyPrefix}-diff-label`, [
-          { text: `${" ".repeat(innerPad)}Changes`, color: theme.muted },
-        ]));
-        rows.push(...indentedRows(rendered, `${keyPrefix}-diff`));
-      }
     }
-  }
-
-  if (presentation.observations) {
-    const counts = new Map<string, number>();
-    for (const call of presentation.observations) {
-      const state = call.status === "ok" ? "done" : call.status ?? "pending";
-      counts.set(state, (counts.get(state) ?? 0) + 1);
-    }
-    const states = timeline
-      ? ["running", "done", "error", "unavailable", "cancelled", "partial", "empty", "pending"]
-      : ["done", "running", "error", "pending"];
-    const statuses = states
-      .filter((state) => counts.has(state)).map((state) => `${counts.get(state)} ${state}`).join(" · ");
-    const activity = timeline ? activitySummary(groupToolCalls(presentation.observations)) : "";
-    const summary = [activity, statuses].filter(Boolean).join(" · ");
-    const summaryWidth = timeline ? bodyWidth : safeWidth;
-    wrapPreservingWhitespace(summary, summaryWidth).forEach((line, index) => {
-      rows.push(inlineRow(`${keyPrefix}-summary-${index}`, [
-        { text: timeline ? `${" ".repeat(innerPad)}${line}` : line, color: theme.muted },
-      ]));
-    });
-  }
-
-  for (const [kind, calls] of [["observation", presentation.observations], ["wait", presentation.waits]] as const) {
-    for (const [index, child] of (calls ?? []).entries()) {
-      const childKey = `${keyPrefix}-${kind}-${child.id ?? index}`;
-      if (!style.dense && !timeline) rows.push(blankRow(`${childKey}-gap`));
-      const childRows = toolCallRows(child, timeline ? bodyWidth : safeWidth, collapsed, theme, childKey, diffExpanded, {
-        style, live: presentation.live, nested: true,
-      });
-      rows.push(...(timeline ? indentedRows(childRows, childKey) : childRows));
-    }
-  }
-  if (!framed) {
-    if (!inlineSuffix && (presentation.nested || style.tools !== "panel") && suffixParts.length > 0) {
-      rows.push(inlineRow(`${keyPrefix}-duration`, suffixParts));
-    }
-    return rows;
-  }
-  const [headerRow, ...body] = rows;
-  const headerRuleWidth = Math.max(0, headerWidth - displayWidth(header));
-  const footerRuleWidth = Math.max(0, headerWidth - suffixParts.reduce((sum, part) => sum + displayWidth(part.text), 0));
-  const rule = (length: number) => length > 0 ? ` ${"─".repeat(length - 1)}` : "";
-  const framedRows: TranscriptRow[] = [{
-    ...headerRow,
-    node: <Box height={1} flexShrink={0}>
-      <Text color={theme.muted}>┌─ </Text>
-      <Box width={headerWidth} height={1} flexShrink={0}>
-        {headerRow.node}<Text color={theme.muted}>{rule(headerRuleWidth)}</Text>
-      </Box>
-      <Text color={theme.muted}>──┐</Text>
-    </Box>,
-  }];
-  for (const row of body) {
-    framedRows.push({
-      ...row,
-      node: <Box height={1} flexShrink={0}>
-        <Text color={theme.muted}>│ </Text>
-        <Box width={safeWidth} height={1} flexShrink={0}>{row.node}</Box>
-        <Text color={theme.muted}> │</Text>
-      </Box>,
-    });
-  }
-  framedRows.push({
-    key: `${keyPrefix}-footer`,
-    node: suffixParts.length > 0
-      ? <Box height={1} flexShrink={0}>
-          <Text color={theme.muted}>└─ </Text>
-          <Box width={headerWidth} height={1} flexShrink={0}>
-            {inlineRow(`${keyPrefix}-meta`, suffixParts, headerWidth).node}
-            <Text color={theme.muted}>{rule(footerRuleWidth)}</Text>
-          </Box>
-          <Text color={theme.muted}>──┘</Text>
-        </Box>
-      : <Text color={theme.muted} wrap="truncate">└{"─".repeat(Math.max(0, width - 2))}┘</Text>,
   });
-  return framedRows;
+
+  return rows;
 }
 
 function thinkingTextRows(
@@ -719,22 +1094,26 @@ function assistantRows(
     rows.push(...toolCallRows(target, width, options.collapsed, theme, key, options.diffExpanded ?? false, { style, live: liveView, waits }));
   };
   const appendTools = (calls: ChatToolCallView[], key: string): void => {
-    for (const [index, run] of observationRuns(calls.filter(visible)).entries()) {
-      const groupKey = `${key}-${run[0].id ?? index}`;
-      if (run.length === 1) { appendTool(run[0], groupKey); continue; }
-      const running = run.some((call) => call.status === "running");
-      const failed = run.some((call) => call.status === "error");
-      const status = (style.tools === "timeline" && running) ? "running"
-        : failed ? "error"
-        : running ? "running"
-        : run.some((call) => call.status === "unavailable") ? "unavailable"
-        : run.some((call) => call.status === "cancelled") ? "cancelled"
-        : run.some((call) => call.status === "partial") ? "partial"
-        : run.every((call) => call.status === "empty") ? "empty"
-        : run.every((call) => call.status === "ok" || call.status === "empty") ? "ok" : undefined;
+    const renderableCalls = calls.filter(visible).filter((call) => {
+      const parent = groups.parents.get(call);
+      return !(parent && visibleCalls.has(parent));
+    });
+    const toolGroups = groupConsecutiveToolCalls(renderableCalls, {
+      combineExploration: style.tools === "codex",
+    });
+    for (const [index, group] of toolGroups.entries()) {
+      const groupKey = `${key}-${group.calls[0]?.id ?? index}`;
+      if (group.calls.length === 1) {
+        appendTool(group.calls[0], groupKey);
+        continue;
+      }
       addGap(`${groupKey}-gap`);
-      rows.push(...toolCallRows({ name: "observation_group", label: "Inspecting project", status, argumentsSummary: "" },
-        width, options.collapsed, theme, groupKey, options.diffExpanded ?? false, { style, live: liveView, observations: run }));
+      rows.push(
+        ...toolGroupRows(group, width, options.collapsed, theme, groupKey, options.diffExpanded ?? false, {
+          style,
+          live: liveView,
+        }),
+      );
     }
   };
 

@@ -5,6 +5,7 @@ import { workerContractPart } from "./worker";
 import {
   environmentPart,
   extraPart,
+  pluginInstructionParts,
   projectPart,
   rulesPart,
   skillsPart,
@@ -35,6 +36,7 @@ export function composePromptParts(options: SystemPromptOptions): PromptPart[] {
       modeAdditionPart(options),
       coordinatorPart(options),
       includeInstructions ? skillsPart(options) : undefined,
+      ...(includeInstructions ? pluginInstructionParts(options) : []),
       extraPart(options),
       options.includeClosing === false ? undefined : closingPart(options),
     ]),

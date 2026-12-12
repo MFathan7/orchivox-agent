@@ -79,6 +79,7 @@ export const HELP_SECTIONS: HelpSection[] = [
     title: "Panels",
     rows: [
       { keys: "Shift+Tab", description: "Cycle the agent mode" },
+      { keys: "Shift+Up / Shift+Down", description: "Raise or lower thinking effort for the active mode" },
       { keys: "Ctrl+P", description: "Open the command palette" },
       { keys: "Ctrl+Q", description: "Open queued messages without changing your draft" },
       { keys: "/mcp", description: "MCP servers, sign-in, tools, resources, and prompts" },

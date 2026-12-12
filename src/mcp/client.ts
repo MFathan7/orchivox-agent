@@ -1,7 +1,9 @@
+import { basename } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { z } from "zod";
 
 import { McpLifecycleConfigSchema, type McpLifecycleConfig, type McpServerConfig } from "../config/loader";
@@ -9,7 +11,15 @@ import type { AgentTool, ToolRegistry } from "../tools/registry";
 import type { JsonSchemaObject } from "../types/schema";
 import { McpSchemaValidator } from "./schema-validator";
 import type { JsonSchemaType } from "@modelcontextprotocol/sdk/validation";
-import { McpError, ErrorCode, ToolListChangedNotificationSchema, ResourceListChangedNotificationSchema, PromptListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
+import {
+  McpError,
+  ErrorCode,
+  ListRootsRequestSchema,
+  LoggingMessageNotificationSchema,
+  ToolListChangedNotificationSchema,
+  ResourceListChangedNotificationSchema,
+  PromptListChangedNotificationSchema,
+} from "@modelcontextprotocol/sdk/types.js";
 import { McpToolResultEnvelopeSchema, mcpToolOutput } from "./tool-result";
 import { catalogTools, queryMcpCatalog, mcpRequestFailure, type McpCapabilities, type McpCatalogQuery } from "./catalog";
 import { currentTurnContext } from "../agent/turn-context";
@@ -21,6 +31,8 @@ import { UnauthorizedError, type OAuthClientProvider } from "@modelcontextprotoc
 import type { RequestOptions } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import { McpCatalogCache, McpToolInfoSchema, catalogHash, mcpCacheIdentity, type McpToolInfo } from "./cache";
 import { McpConnectionPool, McpConnectionReplaced, McpConnectionTimeout, McpProgressRelay, McpManagedTransport } from "./lifecycle";
+import { buildMcpToolName } from "./names";
+import { normalizeMcpInputSchema } from "./schema-normalize";
 export { mcpToolOutput } from "./tool-result";
 
 export interface McpConnectionReport {
@@ -28,14 +40,73 @@ export interface McpConnectionReport {
   failed: Array<{ server: string; error: string }>;
 }
 
+export interface McpPublishedToolInfo {
+  publishedName: string;
+  name: string;
+  title?: string;
+  description?: string;
+  inputSchema: JsonSchemaObject;
+  annotations?: McpToolInfo["annotations"];
+  readOnly: boolean;
+  allowInPlan: boolean;
+}
+
 interface Connection {
   name: string; config: McpServerConfig; identity: string; group: string; client: Client; controller: AbortController;
   phase: "connecting" | "connected" | "reconnecting" | "failed" | "disconnected";
   desired: boolean; attempt: number; toolsEpoch: number; resourcesEpoch: number; promptsEpoch: number; toolsStale: boolean;
-  schemas: Map<string, string>; timer?: ReturnType<typeof setTimeout>; refreshTimer?: ReturnType<typeof setTimeout>;
+  schemas: Map<string, string>; toolInfos: McpPublishedToolInfo[];
+  timer?: ReturnType<typeof setTimeout>; refreshTimer?: ReturnType<typeof setTimeout>;
   connecting?: Promise<string[]>; refreshing?: Promise<void>; closing?: Promise<void>;
   transportFailed?: boolean;
 }
+
+const MAX_LOG_LINES = 120;
+const MAX_LOG_BYTES = 16_384;
+
+const McpListToolsEnvelopeSchema = z.object({
+  tools: z.array(z.unknown()).default([]),
+  nextCursor: z.string().optional(),
+}).passthrough();
+
+function matchesToolPatternList(patterns: readonly string[] | undefined, rawName: string, publishedName: string): boolean {
+  if (!patterns || patterns.length === 0) return false;
+  for (const pattern of patterns) {
+    const trimmed = pattern.trim();
+    if (!trimmed) continue;
+    if (trimmed === rawName || trimmed === publishedName) return true;
+    if (trimmed.includes("*")) {
+      const escaped = trimmed.split("*").map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*");
+      const regex = new RegExp(`^${escaped}$`);
+      if (regex.test(rawName) || regex.test(publishedName)) return true;
+    }
+  }
+  return false;
+}
+
+function isAuthFailureError(error: unknown): boolean {
+  return (
+    error instanceof UnauthorizedError ||
+    error instanceof McpLoginRequired ||
+    Boolean(error && typeof error === "object" && "code" in error && (error as { code?: unknown }).code === 401)
+  );
+}
+
+function isStreamableFallbackEligible(error: unknown): boolean {
+  if (isAuthFailureError(error)) return false;
+  if (error instanceof McpConnectionTimeout || error instanceof McpConnectionReplaced) return false;
+  if (error instanceof StreamableHTTPError) {
+    return error.code !== undefined && [400, 404, 405, 406, 415, 501].includes(error.code);
+  }
+  if (error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "number") {
+    const code = (error as { code: number }).code;
+    if ([400, 404, 405, 406, 415, 501].includes(code)) return true;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return /\b(400|404|405|406|415|501)\b|invalid content[- ]type|method not allowed|not acceptable/i.test(message);
+}
+
+export type McpChangeKind = "lifecycle" | "log";
 
 export class McpClientManager {
   private readonly registry: ToolRegistry;
@@ -44,12 +115,16 @@ export class McpClientManager {
   private readonly failures = new Map<string, string>();
   private readonly pending = new Set<Client>();
   private readonly connections = new Map<string, Connection>();
-  private readonly listeners = new Set<() => void>();
+  private readonly listeners = new Set<(kind: McpChangeKind) => void>();
+  private readonly logBuffers = new Map<string, string[]>();
   private readonly pool: McpConnectionPool;
   private readonly cache: McpCatalogCache;
   private readonly scope: string;
+  private readonly repoRoot: string;
+  private readonly version: string;
   private readonly lifecycle: McpLifecycleConfig;
   private changeTimer?: ReturnType<typeof setTimeout>;
+  private pendingChangeKind?: McpChangeKind;
   private closed = false;
   private readonly validator = new McpSchemaValidator();
   private catalogRegistered = false;
@@ -57,7 +132,16 @@ export class McpClientManager {
   private readonly auth?: McpAuthManager;
   private readonly configs = new Map<string, McpServerConfig>();
 
-  constructor(options: { registry: ToolRegistry; skills?: SkillRegistry; auth?: McpAuthManager; lifecycle?: Partial<McpLifecycleConfig>; cacheDirectory?: string; scope?: string }) {
+  constructor(options: {
+    registry: ToolRegistry;
+    skills?: SkillRegistry;
+    auth?: McpAuthManager;
+    lifecycle?: Partial<McpLifecycleConfig>;
+    cacheDirectory?: string;
+    scope?: string;
+    repoRoot?: string;
+    version?: string;
+  }) {
     this.registry = options.registry;
     this.skills = options.skills;
     this.auth = options.auth;
@@ -65,26 +149,73 @@ export class McpClientManager {
     this.pool = new McpConnectionPool(this.lifecycle.connect_concurrency);
     this.cache = new McpCatalogCache(options.cacheDirectory);
     this.scope = options.scope ?? process.cwd();
+    this.repoRoot = options.repoRoot ?? process.cwd();
+    this.version = options.version ?? "1.2.1";
   }
-  subscribe(listener: () => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
-  private changed() {
-    if (this.closed || this.changeTimer) return;
-    this.changeTimer = setTimeout(() => { this.changeTimer = undefined; if (!this.closed) for (const listener of this.listeners) listener(); }, 50);
+
+  subscribe(listener: (kind: McpChangeKind) => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
+  private changed(kind: McpChangeKind = "lifecycle") {
+    if (this.closed) return;
+    if (this.pendingChangeKind !== "lifecycle") this.pendingChangeKind = kind;
+    if (this.changeTimer) return;
+    this.changeTimer = setTimeout(() => {
+      this.changeTimer = undefined;
+      const emitted = this.pendingChangeKind ?? "lifecycle";
+      this.pendingChangeKind = undefined;
+      if (!this.closed) for (const listener of this.listeners) listener(emitted);
+    }, 50);
   }
   configureLifecycle(value: Partial<McpLifecycleConfig>) { Object.assign(this.lifecycle, McpLifecycleConfigSchema.parse(value)); this.pool.setLimit(this.lifecycle.connect_concurrency); }
+
+  private appendLog(server: string, rawLine: string): void {
+    const cleaned = Bun.stripANSI(this.clean(rawLine)).replace(/[\x00-\x08\x0b-\x1f\x7f]/g, " ").trim();
+    if (!cleaned) return;
+    const buffer = this.logBuffers.get(server) ?? [];
+    buffer.push(cleaned.slice(0, 1024));
+    while (buffer.length > MAX_LOG_LINES) buffer.shift();
+    let total = buffer.reduce((sum, entry) => sum + entry.length + 1, 0);
+    while (total > MAX_LOG_BYTES && buffer.length > 1) {
+      total -= (buffer.shift()?.length ?? 0) + 1;
+    }
+    this.logBuffers.set(server, buffer);
+    this.changed("log");
+  }
+
+  logs(server: string): string[] {
+    return [...(this.logBuffers.get(server) ?? [])];
+  }
+
+  toolInfos(server: string): McpPublishedToolInfo[] {
+    return [...(this.connections.get(server)?.toolInfos ?? [])];
+  }
+
   status(server: string) {
     const connection = this.connections.get(server), cached = connection ? this.cache.get(connection.identity) : undefined;
-    return { phase: connection?.phase ?? "disconnected", attempt: connection?.attempt ?? 0, stale: !this.clients.has(server) || connection?.toolsStale === true,
-      cachedTools: cached?.tools.map((tool) => `mcp__${server}__${tool.name}`) ?? [], cachedCapabilities: cached?.capabilities,
-      serverVersion: cached?.server.version, fingerprint: cached?.fingerprint,
-      revision: connection ? `${connection.group}:${connection.toolsEpoch}:${connection.resourcesEpoch}:${connection.promptsEpoch}` : "none" };
+    const usedCached = new Set<string>();
+    const cachedTools = cached?.tools.map((tool) => {
+      const name = buildMcpToolName(server, tool.name, usedCached);
+      usedCached.add(name);
+      return name;
+    }) ?? [];
+    return {
+      phase: connection?.phase ?? "disconnected",
+      attempt: connection?.attempt ?? 0,
+      stale: !this.clients.has(server) || connection?.toolsStale === true,
+      cachedTools,
+      cachedCapabilities: cached?.capabilities,
+      serverVersion: cached?.server.version,
+      fingerprint: cached?.fingerprint,
+      revision: connection ? `${connection.group}:${connection.toolsEpoch}:${connection.resourcesEpoch}:${connection.promptsEpoch}` : "none",
+    };
   }
+
   private current(connection: Connection) { return !this.closed && this.connections.get(connection.name) === connection; }
   private live(connection: Connection) { return this.current(connection) && !connection.controller.signal.aborted && this.clients.get(connection.name) === connection.client; }
   private assertCurrent(connection: Connection) { if (!this.current(connection) || connection.controller.signal.aborted) throw new McpConnectionReplaced(); }
   authStatus(server: string, config: McpServerConfig) { return this.auth?.status(server, config); }
   onAuthChange(listener: () => void) { return this.auth?.subscribe(listener) ?? (() => {}); }
   private clean<T>(value: T): T { return this.auth?.redactor.sanitize(value) ?? value; }
+
   async authenticate(server: string, config: McpServerConfig, action: "login" | "logout" | "refresh" | "cancel" | "open", storage?: "native" | "session", signal?: AbortSignal): Promise<string> {
     if (this.closed) throw new Error("MCP manager is closed.");
     if (!this.auth) throw new Error("OAuth is unavailable in this MCP host.");
@@ -116,7 +247,6 @@ export class McpClientManager {
 
   async query(query: McpCatalogQuery, signal?: AbortSignal, progress?: (value: ToolProgress) => void): Promise<ToolOutput> {
     if (signal?.aborted) return mcpRequestFailure(signal.reason, signal);
-    if (currentTurnContext()?.mode === "plan") return { status: "unavailable", code: "mcp_plan_restricted", text: "MCP resources and prompts are unavailable in PLAN mode." };
     const connection = this.connections.get(query.server);
     const pageKey = query.action === "list" || query.action === "templates" ? `${query.kind}:${JSON.stringify([query.action, query.cursor ?? null])}` : undefined;
     const cached = connection ? this.cache.get(connection.identity) : undefined, page = pageKey ? cached?.pages[pageKey] : undefined;
@@ -150,7 +280,6 @@ export class McpClientManager {
     if (!this.skills) throw new Error("MCP resource skills are unavailable in this host.");
     const absolute = new URL(uri).href;
     const document = await this.skills.selectResource({ server, uri: absolute, read: async (signal) => {
-      if (currentTurnContext()?.mode === "plan") throw new Error("MCP resource skills are unavailable in PLAN mode.");
       const client = this.clients.get(server);
       if (!client) throw new Error(`MCP server ${JSON.stringify(server)} is not connected.`);
       if (!this.capabilities(server).resources) throw new Error(`MCP server ${JSON.stringify(server)} does not provide resources.`);
@@ -203,16 +332,52 @@ export class McpClientManager {
     return this.startConnection(name, config, 0, signal);
   }
 
+  private createClient(): Client {
+    return new Client(
+      { name: "orchivox-agent", version: this.version },
+      { capabilities: { roots: { listChanged: true } }, jsonSchemaValidator: this.validator },
+    );
+  }
+
+  private formatConnectionError(name: string, error: unknown): string {
+    const base = this.clean(error instanceof Error ? error.message : String(error));
+    const stderrLines = (this.logBuffers.get(name) ?? [])
+      .filter((entry) => entry.startsWith("[stderr] "))
+      .map((entry) => entry.slice("[stderr] ".length).trim())
+      .filter(Boolean);
+    if (stderrLines.length === 0) return base;
+    const tail = stderrLines.slice(-3).join(" | ");
+    return base.includes(tail) ? base : `${base} (stderr: ${tail})`;
+  }
+
   private startConnection(name: string, config: McpServerConfig, attempt: number, signal?: AbortSignal): Promise<string[]> {
     signal?.throwIfAborted();
     const previous = this.connections.get(name); if (previous?.timer) clearTimeout(previous.timer);
-    const client = new Client({ name: "orchivox-agent", version: "0.2.0" }, { jsonSchemaValidator: this.validator });
-    const connection: Connection = { name, config, identity: mcpCacheIdentity(this.scope, name, config), group: crypto.randomUUID(), client, controller: new AbortController(),
-      phase: attempt ? "reconnecting" : "connecting", desired: true, attempt, toolsEpoch: 0, resourcesEpoch: 0, promptsEpoch: 0, toolsStale: true, schemas: new Map() };
+    if (attempt === 0) this.logBuffers.delete(name);
+    const client = this.createClient();
+    const connection: Connection = {
+      name,
+      config,
+      identity: mcpCacheIdentity(this.scope, name, config),
+      group: crypto.randomUUID(),
+      client,
+      controller: new AbortController(),
+      phase: attempt ? "reconnecting" : "connecting",
+      desired: true,
+      attempt,
+      toolsEpoch: 0,
+      resourcesEpoch: 0,
+      promptsEpoch: 0,
+      toolsStale: true,
+      schemas: new Map(),
+      toolInfos: [],
+    };
     this.connections.set(name, connection); this.pending.add(client); this.installNotifications(connection); this.changed();
     const aborted = () => connection.controller.abort(signal?.reason); signal?.addEventListener("abort", aborted, { once: true });
     const connecting = this.pool.run(connection.controller.signal, async () => {
-      const timeout = setTimeout(() => connection.controller.abort(new McpConnectionTimeout()), this.lifecycle.connect_timeout_ms);
+      const connectTimeout = config.connect_timeout_ms ?? this.lifecycle.connect_timeout_ms;
+      const deadline = Date.now() + connectTimeout;
+      const timeout = setTimeout(() => connection.controller.abort(new McpConnectionTimeout()), connectTimeout);
       let rejectAbort!: (error: unknown) => void;
       const cancelled = new Promise<never>((_resolve, reject) => { rejectAbort = reject; });
       const stop = () => { void this.closeClient(connection); rejectAbort(connection.controller.signal.reason ?? new McpConnectionReplaced()); };
@@ -221,30 +386,62 @@ export class McpClientManager {
         return await Promise.race([cancelled, (async () => {
           await this.cache.load(connection.identity); this.assertCurrent(connection); this.changed();
           this.auth?.rememberConfig(config); const provider = await this.auth?.provider(name, config); this.assertCurrent(connection);
-          const transport = new McpManagedTransport(this.buildTransport(name, config, provider), (error) => {
-            if (!this.current(connection) || !connection.desired || connection.controller.signal.aborted) return;
-            const code = "code" in error ? error.code : undefined;
-            if (code === 400 || code === 422) return;
-            this.authFailure(name, error, config); connection.transportFailed = true;
-            if (this.live(connection)) this.connectionLost(connection); else connection.controller.abort(error);
-            void this.closeClient(connection);
-          });
-          await client.connect(transport, { signal: connection.controller.signal, timeout: this.lifecycle.connect_timeout_ms }); this.assertCurrent(connection);
+          let fallbackProbe = config.transport === "http";
+          const attachTransport = (transportOverride?: "sse") => {
+            let activeTransport = true;
+            const managed = new McpManagedTransport(this.buildTransport(name, config, provider, transportOverride), (error) => {
+              if (!activeTransport || fallbackProbe) return;
+              if (!this.current(connection) || !connection.desired || connection.controller.signal.aborted) return;
+              const code = "code" in error ? error.code : undefined;
+              if (code === 400 || code === 422) return;
+              this.authFailure(name, error, config); connection.transportFailed = true;
+              if (this.live(connection)) this.connectionLost(connection); else connection.controller.abort(error);
+              void this.closeClient(connection);
+            });
+            return { managed, deactivate: () => { activeTransport = false; } };
+          };
+
+          const primary = attachTransport();
+          try {
+            await connection.client.connect(primary.managed, { signal: connection.controller.signal, timeout: connectTimeout });
+            fallbackProbe = false;
+          } catch (primaryError) {
+            primary.deactivate();
+            if (!fallbackProbe || !isStreamableFallbackEligible(primaryError)) {
+              fallbackProbe = false;
+              throw primaryError;
+            }
+            fallbackProbe = false;
+            this.assertCurrent(connection);
+            this.appendLog(name, "[transport] Streamable HTTP rejected by endpoint; falling back to SSE transport.");
+            await connection.client.close().catch(() => {});
+            this.pending.delete(connection.client);
+            const sseClient = this.createClient();
+            connection.client = sseClient;
+            this.pending.add(sseClient);
+            this.installNotifications(connection);
+            const remaining = Math.max(1000, deadline - Date.now());
+            const sse = attachTransport("sse");
+            await sseClient.connect(sse.managed, { signal: connection.controller.signal, timeout: remaining });
+          }
+
+          this.assertCurrent(connection);
           const tools = await this.discoverTools(connection); this.assertCurrent(connection);
-          this.publish(connection, tools); this.clients.set(name, client); this.configs.set(name, config); connection.phase = "connected";
+          this.publish(connection, tools); this.clients.set(name, connection.client); this.configs.set(name, config); connection.phase = "connected";
           this.ensureCatalogTools(); this.saveTools(connection, tools); this.failures.delete(name); this.changed(); return this.toolNames(name);
         })()]);
       } finally { clearTimeout(timeout); connection.controller.signal.removeEventListener("abort", stop); }
     }).catch(async (error) => {
       this.authFailure(name, error, config); this.unpublish(connection); await this.closeClient(connection);
+      const formatted = this.formatConnectionError(name, error);
       if (this.current(connection) && connection.desired) {
-        connection.phase = "failed"; this.failures.set(name, this.clean(error instanceof Error ? error.message : String(error)));
+        connection.phase = "failed"; this.failures.set(name, formatted);
         const transportFailure = connection.transportFailed || error instanceof McpConnectionTimeout || error instanceof McpError && error.code === ErrorCode.ConnectionClosed;
         if (!signal?.aborted && (attempt > 0 || transportFailure)) this.scheduleReconnect(connection);
         this.changed();
       }
-      throw new Error(this.clean(error instanceof Error ? error.message : String(error)));
-    }).finally(() => { this.pending.delete(client); connection.connecting = undefined; signal?.removeEventListener("abort", aborted); });
+      throw new Error(formatted);
+    }).finally(() => { this.pending.delete(connection.client); connection.connecting = undefined; signal?.removeEventListener("abort", aborted); });
     connection.connecting = connecting; return connecting;
   }
 
@@ -252,6 +449,7 @@ export class McpClientManager {
   private unpublish(connection: Connection) {
     this.registry.unregisterGroup(connection.group);
     if (this.clients.get(connection.name) === connection.client) { this.clients.delete(connection.name); this.configs.delete(connection.name); this.tools.delete(connection.name); }
+    connection.toolInfos = [];
   }
   private ensureCatalogTools() {
     if (this.catalogRegistered || !this.listServers().some((name) => this.capabilities(name).resources || this.capabilities(name).prompts)) return;
@@ -266,7 +464,13 @@ export class McpClientManager {
     for (let round = 0; round < 3; round++) {
       const epoch = connection.toolsEpoch, tools: McpToolInfo[] = [], cursors = new Set<string>(); let cursor: string | undefined;
       for (let page = 0; page < this.lifecycle.max_catalog_pages; page++) {
-        signal.throwIfAborted(); const result = await connection.client.listTools({ cursor }, { signal, timeout: this.lifecycle.request_timeout_ms }); this.assertCurrent(connection); signal.throwIfAborted();
+        signal.throwIfAborted();
+        const result = await connection.client.request(
+          { method: "tools/list", params: cursor !== undefined ? { cursor } : {} },
+          McpListToolsEnvelopeSchema,
+          { signal, timeout: connection.config.request_timeout_ms ?? this.lifecycle.request_timeout_ms },
+        );
+        this.assertCurrent(connection); signal.throwIfAborted();
         tools.push(...result.tools.map((tool) => this.clean(McpToolInfoSchema.parse(tool))));
         cursor = result.nextCursor; if (cursor === undefined) break;
         if (cursors.has(cursor)) throw new Error("MCP tools/list repeated a pagination cursor."); cursors.add(cursor);
@@ -276,16 +480,44 @@ export class McpClientManager {
     }
     throw new Error("MCP catalog changed repeatedly during discovery; reconnect when it settles.");
   }
+
   private publish(connection: Connection, tools: McpToolInfo[]) {
     this.assertCurrent(connection);
-    const wrapped = tools.map((tool) => this.wrapTool(connection, tool));
-    this.registry.replaceGroup(connection.group, wrapped); connection.schemas = new Map(tools.map((tool) => [tool.name, catalogHash(tool)]));
-    connection.toolsStale = false; this.tools.set(connection.name, wrapped.map((tool) => tool.name));
+    const used = new Set<string>();
+    const wrapped: AgentTool[] = [];
+    const infos: McpPublishedToolInfo[] = [];
+    const { include_tools: includeTools, exclude_tools: excludeTools } = connection.config;
+
+    for (const tool of tools) {
+      const candidate = buildMcpToolName(connection.name, tool.name, used);
+      if (includeTools && includeTools.length > 0 && !matchesToolPatternList(includeTools, tool.name, candidate)) {
+        continue;
+      }
+      if (excludeTools && excludeTools.length > 0 && matchesToolPatternList(excludeTools, tool.name, candidate)) {
+        continue;
+      }
+      used.add(candidate);
+      const { agentTool, info } = this.wrapTool(connection, tool, candidate);
+      wrapped.push(agentTool);
+      infos.push(info);
+    }
+
+    this.registry.replaceGroup(connection.group, wrapped);
+    connection.schemas = new Map(tools.map((tool) => [tool.name, catalogHash(tool)]));
+    connection.toolInfos = infos;
+    connection.toolsStale = false;
+    this.tools.set(connection.name, wrapped.map((tool) => tool.name));
   }
+
   private saveTools(connection: Connection, tools: McpToolInfo[], preservePages = false) {
-    const server = connection.client.getServerVersion()!, fingerprint = catalogHash([server.name, server.version, tools]);
+    const rawServer = connection.client.getServerVersion();
+    const server = {
+      name: rawServer?.name ?? connection.name,
+      version: rawServer?.version ?? "unknown",
+    };
+    const fingerprint = catalogHash([server.name, server.version, tools]);
     const previous = this.cache.get(connection.identity);
-    this.cache.set({ format: 1, identity: connection.identity, server: { name: server.name, version: server.version }, fingerprint,
+    this.cache.set({ format: 1, identity: connection.identity, server, fingerprint,
       capabilities: this.capabilities(connection.name), tools, capturedAt: Date.now(), pages: preservePages && previous?.fingerprint === fingerprint ? previous.pages : {} });
   }
   private scheduleReconnect(connection: Connection) {
@@ -310,19 +542,28 @@ export class McpClientManager {
     connection.client.setNotificationHandler(ToolListChangedNotificationSchema, () => { if (connection.client.getServerCapabilities()?.tools?.listChanged) invalidate("tools"); });
     connection.client.setNotificationHandler(ResourceListChangedNotificationSchema, () => { if (connection.client.getServerCapabilities()?.resources?.listChanged) invalidate("resources"); });
     connection.client.setNotificationHandler(PromptListChangedNotificationSchema, () => { if (connection.client.getServerCapabilities()?.prompts?.listChanged) invalidate("prompts"); });
+    connection.client.setNotificationHandler(LoggingMessageNotificationSchema, (notification) => {
+      if (!this.current(connection)) return;
+      const { level, logger, data } = notification.params;
+      const body = typeof data === "string" ? data : JSON.stringify(data);
+      this.appendLog(connection.name, `[${level}]${logger ? ` (${logger})` : ""} ${body}`);
+    });
+    connection.client.setRequestHandler(ListRootsRequestSchema, async () => ({
+      roots: [{ uri: pathToFileURL(this.repoRoot).href, name: basename(this.repoRoot) || "workspace" }],
+    }));
   }
   private connectionLost(connection: Connection) {
     if (!this.live(connection)) return;
     this.unpublish(connection); connection.controller.abort(new McpConnectionReplaced()); connection.phase = "failed"; connection.toolsStale = true;
-    this.skills?.removeResources(connection.name); this.failures.set(connection.name, "MCP connection closed. In-flight tool calls were not replayed."); this.scheduleReconnect(connection); this.changed();
+    this.skills?.removeResources(connection.name); this.failures.set(connection.name, this.formatConnectionError(connection.name, "MCP connection closed. In-flight tool calls were not replayed.")); this.scheduleReconnect(connection); this.changed();
   }
   private refreshTools(connection: Connection) {
     if (connection.refreshTimer) clearTimeout(connection.refreshTimer);
     connection.refreshTimer = setTimeout(() => {
       if (!this.live(connection) || connection.refreshing) return;
       connection.refreshing = (async () => {
-        try { const tools = await this.discoverTools(connection, AbortSignal.any([connection.controller.signal, AbortSignal.timeout(this.lifecycle.connect_timeout_ms)])); this.assertCurrent(connection); this.publish(connection, tools); this.saveTools(connection, tools, true); this.failures.delete(connection.name); }
-        catch (error) { if (this.live(connection)) { this.authFailure(connection.name, error); this.failures.set(connection.name, this.clean(error instanceof Error ? error.message : String(error))); } }
+        try { const tools = await this.discoverTools(connection, AbortSignal.any([connection.controller.signal, AbortSignal.timeout(connection.config.connect_timeout_ms ?? this.lifecycle.connect_timeout_ms)])); this.assertCurrent(connection); this.publish(connection, tools); this.saveTools(connection, tools, true); this.failures.delete(connection.name); }
+        catch (error) { if (this.live(connection)) { this.authFailure(connection.name, error); this.failures.set(connection.name, this.formatConnectionError(connection.name, error)); } }
         finally { connection.refreshing = undefined; if (this.live(connection)) this.changed(); }
       })();
     }, 100);
@@ -333,7 +574,8 @@ export class McpClientManager {
     let active = true;
     const relay = new McpProgressRelay(progress, () => active && !combined.aborted && this.live(connection), (value) => this.clean(value));
     try {
-      combined.throwIfAborted(); const result = await operation({ signal: combined, timeout: this.lifecycle.request_timeout_ms, maxTotalTimeout: this.lifecycle.request_timeout_ms, onprogress: (value) => relay.accept(value) });
+      const timeout = connection.config.request_timeout_ms ?? this.lifecycle.request_timeout_ms;
+      combined.throwIfAborted(); const result = await operation({ signal: combined, timeout, maxTotalTimeout: timeout, onprogress: (value) => relay.accept(value) });
       this.assertCurrent(connection); combined.throwIfAborted(); return result;
     } finally { relay.close(!combined.aborted); active = false; }
   }
@@ -350,38 +592,86 @@ export class McpClientManager {
   }
 
   private authFailure(server: string, error: unknown, config = this.configs.get(server)) {
-    if (config && (error instanceof UnauthorizedError || error instanceof McpLoginRequired || error && typeof error === "object" && "code" in error && error.code === 401)) this.auth?.required(server, config);
+    if (config && isAuthFailureError(error)) this.auth?.required(server, config);
   }
-  private buildTransport(name: string, config: McpServerConfig, authProvider?: OAuthClientProvider) {
-    if (config.transport === "stdio") {
+
+  private buildTransport(name: string, config: McpServerConfig, authProvider?: OAuthClientProvider, transportOverride?: "sse") {
+    const transportKind = transportOverride ?? config.transport;
+    if (transportKind === "stdio") {
       if (!config.command) throw new Error(`mcp server "${name}" needs a command for stdio transport`);
-      return new StdioClientTransport({
+      const transport = new StdioClientTransport({
         command: config.command,
         args: config.args,
+        cwd: config.cwd,
         env: { ...collectEnv(), ...config.env },
         stderr: "pipe",
       });
+      const stderr = transport.stderr;
+      if (stderr) {
+        let partial = "";
+        stderr.on("data", (chunk: Buffer | string) => {
+          partial += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+          const lines = partial.split(/\r?\n/);
+          partial = lines.pop() ?? "";
+          for (const line of lines) {
+            if (line.trim()) this.appendLog(name, `[stderr] ${line}`);
+          }
+        });
+        stderr.on("end", () => {
+          if (partial.trim()) this.appendLog(name, `[stderr] ${partial}`);
+          partial = "";
+        });
+        stderr.on("error", () => {});
+      }
+      return transport;
     }
-    if (!config.url) throw new Error(`mcp server "${name}" needs a url for ${config.transport} transport`);
+    if (!config.url) throw new Error(`mcp server "${name}" needs a url for ${transportKind} transport`);
     const url = new URL(config.url);
     const requestInit =
       !authProvider && config.headers && Object.keys(config.headers).length > 0 ? { headers: config.headers } : undefined;
     const authOptions = authProvider ? { authProvider, fetch: this.auth!.transportFetch(config) } : {};
-    if (config.transport === "sse") {
+    if (transportKind === "sse") {
       return new SSEClientTransport(url, { ...authOptions, ...(requestInit ? { requestInit } : {}) });
     }
     return new StreamableHTTPClientTransport(url, { ...authOptions, ...(requestInit ? { requestInit } : {}), reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 1, maxReconnectionDelay: 1, reconnectionDelayGrowFactor: 1 } });
   }
 
-  private wrapTool(connection: Connection, tool: McpToolInfo): AgentTool {
-    const { name: serverName, client } = connection, toolName = `mcp__${serverName}__${tool.name}`, fingerprint = catalogHash(tool);
+  private wrapTool(connection: Connection, tool: McpToolInfo, publishedName: string): { agentTool: AgentTool; info: McpPublishedToolInfo } {
+    const { name: serverName, client, config } = connection;
+    const fingerprint = catalogHash(tool);
     const validateStructured = tool.outputSchema ? this.validator.getValidator(tool.outputSchema as JsonSchemaType) : undefined;
-    return {
-      name: toolName,
-      description: this.clean(`(MCP server ${serverName}) ${tool.description ?? tool.name}`),
+    const normalizedSchema = normalizeMcpInputSchema(this.clean(tool.inputSchema));
+    const isExplicitlyReadOnly =
+      tool.annotations?.readOnlyHint === true ||
+      matchesToolPatternList(config.read_only_tools, tool.name, publishedName);
+    const isExplicitlyMutating =
+      tool.annotations?.destructiveHint === true || tool.annotations?.readOnlyHint === false;
+    const allowInPlan =
+      config.allow_in_plan === false
+        ? false
+        : config.allow_in_plan === true || isExplicitlyReadOnly || !isExplicitlyMutating;
+
+    const description = this.clean(`(MCP server ${serverName}) ${tool.description ?? tool.title ?? tool.name}`);
+    const info: McpPublishedToolInfo = {
+      publishedName,
+      name: tool.name,
+      ...(tool.title ? { title: this.clean(tool.title) } : {}),
+      ...(tool.description ? { description: this.clean(tool.description) } : {}),
+      inputSchema: normalizedSchema,
+      ...(tool.annotations ? { annotations: tool.annotations } : {}),
+      readOnly: isExplicitlyReadOnly,
+      allowInPlan,
+    };
+
+    const agentTool: AgentTool = {
+      name: publishedName,
+      description,
       parameters: z.record(z.string(), z.unknown()),
-      parametersJsonSchema: this.clean(tool.inputSchema) as JsonSchemaObject,
-      readOnly: false,
+      parametersJsonSchema: normalizedSchema,
+      readOnly: isExplicitlyReadOnly,
+      allowInPlan,
+      resolveWorkspaceArgs: false,
+      concurrency: isExplicitlyReadOnly ? "shared" : "exclusive",
       enabled: () => this.live(connection) && !connection.toolsStale,
       execute: async (args, context) => {
         if (!this.live(connection) || connection.toolsStale || connection.schemas.get(tool.name) !== fingerprint) return { status: "unavailable", code: "mcp_catalog_changed", text: "MCP connection or tool definition changed since this request's catalog snapshot. This call was not sent." };
@@ -399,9 +689,9 @@ export class McpClientManager {
         }
       },
     };
+    return { agentTool, info };
   }
 }
-
 
 function collectEnv(): Record<string, string> {
   const env: Record<string, string> = {};

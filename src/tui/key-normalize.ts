@@ -4,6 +4,52 @@ export interface InputEmitter {
   emit(event: string | symbol, ...args: unknown[]): boolean;
 }
 
+export interface RawInputEmitter {
+  on?(event: string, listener: (data: Buffer | string) => void): unknown;
+  off?(event: string, listener: (data: Buffer | string) => void): unknown;
+  prependListener?(event: string, listener: (data: Buffer | string) => void): unknown;
+  removeListener?(event: string, listener: (data: Buffer | string) => void): unknown;
+}
+
+/**
+ * Subscribes to raw terminal chunks through Ink's `internal_eventEmitter` so
+ * `stdin` stays in paused mode and avoids paused-vs-flowing conflicts. Falls
+ * back to `stdin.on("data")` only when no Ink emitter is available.
+ */
+export function subscribeRawInput(
+  emitter: RawInputEmitter | undefined,
+  stdin: RawInputEmitter | undefined,
+  listener: (data: string) => void,
+  options: { prepend?: boolean } = {},
+): () => void {
+  const handler = (chunk: Buffer | string): void => {
+    listener(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+  };
+  if (emitter?.on || (options.prepend && emitter?.prependListener)) {
+    if (options.prepend && emitter.prependListener) {
+      emitter.prependListener("input", handler);
+    } else {
+      emitter.on?.("input", handler);
+    }
+    return () => {
+      if (emitter.off) emitter.off("input", handler);
+      else emitter.removeListener?.("input", handler);
+    };
+  }
+  if (stdin) {
+    if (options.prepend && stdin.prependListener) {
+      stdin.prependListener("data", handler);
+    } else {
+      stdin.on?.("data", handler);
+    }
+    return () => {
+      if (stdin.off) stdin.off("data", handler);
+      else stdin.removeListener?.("data", handler);
+    };
+  }
+  return () => undefined;
+}
+
 const patchedEmitters = new WeakSet<object>();
 
 function modifierBits(modifier: number): { shift: boolean; alt: boolean; ctrl: boolean } {
@@ -87,6 +133,12 @@ export function installKeyNormalizer(emitter?: InputEmitter): () => void {
   emitter.emit = (event: string | symbol, ...args: unknown[]): boolean => {
     if (event === "input" && args.length > 0 && typeof args[0] === "string") {
       const raw = args[0];
+      const arrows = raw.match(/\x1b\[(?:1;\d+)?[ABCD]/g);
+      if (arrows && arrows.length > 1 && arrows.join("") === raw) {
+        let handled = false;
+        for (const arrow of arrows) handled = originalEmit(event, arrow, ...args.slice(1)) || handled;
+        return handled;
+      }
       const normalized = normalizeKeyInput(raw);
       if (normalized !== raw && isInputDebugEnabled()) {
         writeInputDebug(

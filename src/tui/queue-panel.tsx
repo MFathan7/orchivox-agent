@@ -3,6 +3,7 @@ import { Box, Text, useInput, useStdin } from "ink";
 import type { QueuedInput } from "../agent/input-queue";
 import { queuedInputText, type SubmittedInput } from "./input-routing";
 import { PromptComposer, type FileAttachmentRef, type PromptSubmitPayload } from "./composer";
+import { subscribeRawInput } from "./key-normalize";
 import { isMouseSequence, parseMouseWheel } from "./mouse";
 import { useActiveTheme, type Theme } from "./theme";
 
@@ -49,13 +50,15 @@ export function QueuePanel(props: QueuePanelProps): React.ReactElement {
     const index = Math.max(0, Math.min(props.items.length - 1, selectedIndex + delta));
     setSelectedId(props.items[index]?.id);
   }, [props.items, selectedIndex]);
-  const { stdin } = useStdin();
+  const { stdin, internal_eventEmitter } = useStdin();
   React.useEffect(() => {
-    const listener = (data: Buffer | string) => { const delta = parseMouseWheel(String(data)); if (delta && !props.editing) move(-delta * 3); };
     if (props.active === false) return;
-    stdin.on("data", listener);
-    return () => { stdin.off("data", listener); };
-  }, [stdin, move, props.editing, props.active]);
+    return subscribeRawInput(
+      internal_eventEmitter as Parameters<typeof subscribeRawInput>[0],
+      stdin as Parameters<typeof subscribeRawInput>[1],
+      (data) => { const delta = parseMouseWheel(data); if (delta && !props.editing) move(-delta * 3); },
+    );
+  }, [internal_eventEmitter, stdin, move, props.editing, props.active]);
   useInput((input, key) => {
     if (isMouseSequence(input)) return;
     if (props.editing) {

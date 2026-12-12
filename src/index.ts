@@ -11,6 +11,8 @@ import {
   type AgentRunResult,
 } from "./api/server";
 import { AgentOrchestrator } from "./agent/orchestrator";
+import type { PluginLoadReport } from "./agent/hooks";
+import { scaffoldPlugin } from "./plugins/scaffold";
 import { skillSourceKey, visibleSkillLoads } from "./agent/skill-state";
 import { skillEnabled } from "./agent/skill-metadata";
 import { logFreeze, startEventLoopMonitor } from "./agent/freeze-debug";
@@ -40,7 +42,7 @@ import type { BtwTurn } from "./agent/btw";
 import { InputRunCancelled, SessionViewLease, interruptedRun, mainTurnEvents, mainTurnResult, withRunSignal, type InputRunContext, type InputRunResult } from "./agent/run-lifecycle";
 import type { SkillDocument } from "./agent/skills";
 import { dependencyDiagnostics, type SkillDependencyReport } from "./agent/skill-dependencies";
-import { resetSkillAutocompleteCache } from "./tui/autocomplete";
+import { resetSkillAutocompleteCache, setPluginAutocompleteData } from "./tui/autocomplete";
 import {
   GranularPermissionEngine,
   resolvePermissionRules,
@@ -74,6 +76,7 @@ import {
   saveModeReasoning,
   saveModeSteps,
   saveRoleSelection,
+  savePluginDisabled,
   saveTheme,
   saveUiLayout,
   type ConfigMode,
@@ -83,7 +86,8 @@ import { RulesLoader } from "./memory/rules-loader";
 import { estimateMessageTokens } from "./memory/hindsight";
 import { MemoryDatabase, type SessionRecord } from "./memory/sqlite";
 import { McpClientManager, type McpConnectionReport } from "./mcp/client";
-import { mcpCommand, mcpCatalogView, MCP_CONNECTION_ACTIONS } from "./mcp/commands";
+import { mcpCommand, mcpCatalogView, MCP_CONNECTION_ACTIONS, splitCliArgs } from "./mcp/commands";
+import { McpConfigStore, type McpConfigScope } from "./mcp/config";
 import type { McpMenuAction } from "./tui/mcp-menu";
 import type { McpCatalogQuery } from "./mcp/catalog";
 import { McpAuthManager } from "./mcp/auth";
@@ -141,6 +145,7 @@ import {
 } from "./tui/theme";
 import { detectTerminalAppearance } from "./tui/terminal-appearance";
 import { basename, relative, join } from "node:path";
+import packageJson from "../package.json";
 import { WorkspaceTrustManager } from "./security/workspace-trust";
 import { WorkspaceTrustPrompt } from "./tui/trust-modal";
 import type { ReasoningEffortLevel } from "./tui/command-palette";
@@ -187,10 +192,13 @@ export interface RuntimeHandle {
   database: MemoryDatabase;
   snapshots: SnapshotManager;
   statePaths: ProjectStatePaths;
-  plugins: { loaded: string[]; failed: Array<{ file: string; error: string }> };
+  plugins: PluginLoadReport;
+  trustProjectPlugins: () => Promise<PluginLoadReport>;
   mcpServers: string[];
   mcpClient: McpClientManager;
+  mcpConfig: McpConfigStore;
   mcpReady?: Promise<McpConnectionReport>;
+  startMcp: () => Promise<McpConnectionReport>;
   close: () => Promise<void>;
 }
 
@@ -347,7 +355,7 @@ class InterceptingRouter extends ProviderRouter {
 }
 
 export async function bootstrap(
-  options: { repoRoot?: string; configPath?: string; secretsPath?: string; waitForMcp?: boolean } = {},
+  options: { repoRoot?: string; configPath?: string; secretsPath?: string; waitForMcp?: boolean; deferMcpStart?: boolean; trustProject?: boolean } = {},
 ): Promise<RuntimeHandle> {
   const root = options.repoRoot ?? globalThis.process.cwd();
   await runCleanup().catch(() => undefined);
@@ -361,12 +369,15 @@ export async function bootstrap(
     secretsPath: resolved.secretsPath,
     fallbackSecretsPaths: resolved.fallbackSecretsPaths,
   });
+  const mcpConfig = new McpConfigStore(resolved);
+  const mcpSettings = await mcpConfig.read();
+  mcpConfig.apply(mcpSettings);
+  config.mcp = { servers: mcpConfig.servers, lifecycle: mcpSettings.lifecycle, auto_discover: mcpSettings.autoDiscover };
   const statePaths = await ensureProjectState(root);
   const database = new MemoryDatabase(statePaths.memoryDb);
   const rules = new RulesLoader({ rootPath: root });
   const streamRules = await loadStreamRules(`${root}/.agent/rules/stream_rules.yaml`);
   const catalog = loadModelCatalogSync();
-  await primeRuntimeMetadata(config.providers).catch(() => undefined);
   const router = new InterceptingRouter(config, streamRules, catalog);
   // One model pinned by every mode is the session model. Fold it into the main
   // role so a later model change applies everywhere instead of one mode.
@@ -379,6 +390,7 @@ export async function bootstrap(
       await clearModeModelSelections(resolved.configPath);
     })().catch(() => undefined);
   }
+  void primeRuntimeMetadata(config.providers).then(() => router.refresh()).catch(() => undefined);
   void refreshModelCatalog(catalog).then(() => router.refresh()).catch(() => undefined);
   const unsubscribeLearned = subscribeLearnedLimits(() => router.refresh());
   const snapshots = new SnapshotManager({ repoRoot: root, stateDir: statePaths.snapshotsDir });
@@ -403,18 +415,25 @@ export async function bootstrap(
     lsp,
     hashEditLifecycle: lifecycle,
     repoRoot: root,
+    globalPluginsDir: resolved.globalPluginsDir,
     permissions,
   });
-  const plugins = await orchestrator.initialize();
-  const mcpClient = new McpClientManager({ registry: orchestrator.registry, skills: orchestrator.skills, auth: new McpAuthManager({ configPath: resolved.configPath }),
-    lifecycle: config.mcp.lifecycle, scope: resolved.configPath, cacheDirectory: join(statePaths.dataDir, "mcp-catalog") });
+  await orchestrator.initialize({ trustProject: options.trustProject });
+  const mcpClient = new McpClientManager({ registry: orchestrator.registry, skills: orchestrator.skills, auth: new McpAuthManager({
+    configPath: resolved.configPath, configPathFor: (server) => mcpConfig.pathFor(server),
+  }),
+    lifecycle: config.mcp.lifecycle, scope: resolved.configPath, cacheDirectory: join(statePaths.dataDir, "mcp-catalog"), repoRoot: root, version: packageJson.version });
   orchestrator.skills.setMcpServerStatus(() => Object.entries(config.mcp.servers).map(([name, server]) => ({
     name, enabled: server.enabled !== false, connected: mcpClient.listServers().includes(name),
     transport: server.transport, url: server.url,
     capabilities: mcpClient.capabilities(name),
   })));
-  const mcpReady = mcpClient.connectAll(config.mcp.servers);
-  if (options.waitForMcp !== false) await mcpReady;
+  let mcpReady: Promise<McpConnectionReport> | undefined;
+  const startMcp = () => mcpReady ??= mcpClient.connectAll(config.mcp.servers);
+  if (!options.deferMcpStart) {
+    const connecting = startMcp();
+    if (options.waitForMcp !== false) await connecting;
+  }
 
   return {
     config,
@@ -428,15 +447,19 @@ export async function bootstrap(
     database,
     snapshots,
     statePaths,
-    plugins,
+    get plugins() { return orchestrator.pluginManager.getReport(); },
+    trustProjectPlugins: () => orchestrator.loadProjectPlugins(),
     get mcpServers() { return mcpClient.listServers(); },
     mcpClient,
-    mcpReady,
+    mcpConfig,
+    get mcpReady() { return mcpReady; },
+    startMcp,
     close: async () => {
       unsubscribeLearned();
       await orchestrator.btw.close();
       orchestrator.closeSideTurns();
       await orchestrator.closeToolRuntimes();
+      await orchestrator.disposePlugins();
       await orchestrator.stopAllWorkers();
       await orchestrator.bgProcesses.stopAll();
       await mcpClient.close();
@@ -552,7 +575,10 @@ export async function main(
   const runtime = await bootstrap({
     configPath: options.configPath,
     secretsPath: options.secretsPath,
-    waitForMcp: options.command !== "tui",
+    deferMcpStart: options.command === "tui",
+    trustProject: options.command === "tui"
+      ? Boolean(options.trust || new WorkspaceTrustManager().isTrusted(process.cwd()))
+      : true,
   });
 
   if (options.command === "serve") {
@@ -604,6 +630,12 @@ async function runTuiSession(
 ): Promise<{ close: () => Promise<void> }> {
   const projectName = basename(globalThis.process.cwd());
   const root = globalThis.process.cwd();
+  let branch = "unknown";
+  try {
+    branch = (await runGit(globalThis.process.cwd(), ["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim();
+  } catch {
+    branch = "unknown";
+  }
   // Enter first, then push the keyboard flags. The composer must not push
   // again, otherwise the terminal keyboard stack is left dirty on exit.
   enterTerminal();
@@ -630,6 +662,7 @@ async function runTuiSession(
   setTerminalTitle(`Orchivox - ${projectName}`);
   const trustManager = new WorkspaceTrustManager();
   let isWorkspaceTrusted = Boolean(options?.trust || trustManager.isTrusted(root));
+  if (isWorkspaceTrusted) void runtime.startMcp();
   const themeSelection = normalizeThemeSelection(runtime.config.theme);
   const themeChoice = resolveThemeChoice(themeSelection, terminalAppearance);
 
@@ -693,7 +726,9 @@ async function runTuiSession(
     updateNotice: undefined as string | undefined,
     mcpChanging: false,
     mcpOpen: false,
+    mcpAddScope: undefined as McpConfigScope | undefined,
     mcpAuthServer: undefined as string | undefined,
+    pluginsOpen: false,
   };
   const refreshSkillDiagnostics = (): void => {
     state.skills = runtime.orchestrator.skills.listDocuments();
@@ -730,6 +765,18 @@ async function runTuiSession(
     if (configured) state.reasoningByMode[mode] = configured as ReasoningEffortLevel;
   }
   normalizeAllReasoning();
+  let uiConfigSave: Promise<void> = Promise.resolve();
+  const queueUiConfigSave = (save: () => Promise<void>, setting: string, noticeMs = 6000): void => {
+    uiConfigSave = uiConfigSave.then(save).catch((error) => {
+      setNotice(`Could not save ${setting}: ${error instanceof Error ? error.message : String(error)}`, noticeMs);
+    });
+  };
+  const applyModeReasoning = (mode: AgentMode, effort: ReasoningEffortLevel): void => {
+    state.reasoningByMode[mode] = effort;
+    if (state.mode === mode) state.reasoningEffort = effort;
+    runtime.router.setModeReasoning(mode, effort);
+    queueUiConfigSave(() => saveModeReasoning(runtime.configPath, mode, effort), "reasoning");
+  };
   let cancelBackgroundView = (): void => undefined;
   const setActiveMode = (next: AgentMode): void => {
     const changed = state.mode !== next;
@@ -741,12 +788,7 @@ async function runTuiSession(
       state.contextTokens = estimateContextTokens(next, state.messages);
       state.contextSource = "estimated";
       runtime.config.active_mode = next;
-      void saveActiveMode(runtime.configPath, next).catch((error) => {
-        setNotice(
-          `Could not save mode: ${error instanceof Error ? error.message : String(error)}`,
-          6000,
-        );
-      });
+      queueUiConfigSave(() => saveActiveMode(runtime.configPath, next), "mode");
     }
   };
   const estimateContextTokens = (mode: AgentMode, messages: Message[]): number => {
@@ -754,7 +796,6 @@ async function runTuiSession(
     return overhead + messages.reduce((sum, message) => sum + estimateMessageTokens(message), 0);
   };
   let relay: CollabRelay | undefined;
-  let branch = "unknown";
   const approvals = new ApprovalQueue();
   let pendingQuestion: PendingQuestion | undefined;
   let updateView: UpdateView | undefined;
@@ -775,12 +816,6 @@ async function runTuiSession(
       rerender();
     });
   });
-
-  try {
-    branch = (await runGit(globalThis.process.cwd(), ["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim();
-  } catch {
-    branch = "unknown";
-  }
 
   const pushEntry = (role: ChatEntryView["role"], text: string, extra?: Partial<ChatEntryView>): void => {
     state.counter += 1;
@@ -919,7 +954,7 @@ async function runTuiSession(
     config: () => runtime.config.background,
     view: () => ({
       sessionId: state.sessionId, busy: state.busy || inputQueue.active || inputQueue.size > 0, draft: hasComposerDraft,
-      blocked: hasOpenInteraction || state.helpOpen || state.modelsOpen || state.skillsOpen || state.settingsOpen || state.paletteOpen || state.hubOpen || state.sessionTab !== null || Boolean(state.report) || Boolean(approvals.current()) || Boolean(pendingQuestion),
+      blocked: hasOpenInteraction || state.helpOpen || state.modelsOpen || state.skillsOpen || state.settingsOpen || state.paletteOpen || state.hubOpen || state.mcpOpen || state.pluginsOpen || state.sessionTab !== null || Boolean(state.report) || Boolean(approvals.current()) || Boolean(pendingQuestion),
       workers: runtime.orchestrator.subagents.listWorkers().some((worker) => worker.parentSessionId === state.sessionId && ["queued", "preparing", "running", "finalizing"].includes(worker.status)),
     }),
     store: runtime.database,
@@ -963,6 +998,28 @@ async function runTuiSession(
     rerender();
   };
 
+  const syncPluginAutocomplete = (): void => {
+    const agents = runtime.orchestrator.specialistAgents
+      .listLoadedAgents()
+      .filter((agent) => agent.source === "plugin")
+      .map((agent) => ({
+        name: agent.name,
+        description: agent.description,
+        roleModel: agent.roleModel,
+      }));
+    setPluginAutocompleteData({
+      commands: runtime.orchestrator.pluginManager.listCommands().map((cmd) => ({
+        name: cmd.name,
+        description: cmd.description,
+        requiresArgs: cmd.requiresArgs,
+        pluginName: cmd.pluginName,
+      })),
+      agents,
+    });
+  };
+  syncPluginAutocomplete();
+  runtime.orchestrator.setPluginNotifyListener((text) => setNotice(text, 6000));
+
   /**
    * Worker usage is persisted by the orchestrator. Reading the session back
    * keeps the header cost and /stats accurate without double counting.
@@ -997,19 +1054,13 @@ async function runTuiSession(
     }
   };
 
-  let appearanceSave: Promise<void> = Promise.resolve();
   const applyThemeSelection = (next: ThemeSelection, showNotice = true): void => {
     const choice = resolveThemeChoice(next, state.terminalAppearance);
     if (choice.warning) { setNotice(`Cannot apply ${next} on a ${state.terminalAppearance} terminal. Current theme kept.`, 9000); return; }
     state.themeSelection = choice.selection;
     state.currentTheme = choice.theme;
     if (choice.selection === next) {
-      appearanceSave = appearanceSave.then(() => saveTheme(runtime.configPath, next)).catch((error) => {
-        setNotice(
-          `Could not save theme: ${error instanceof Error ? error.message : String(error)}`,
-          6000,
-        );
-      });
+      queueUiConfigSave(() => saveTheme(runtime.configPath, next), "theme");
     }
     if (showNotice) setNotice(`Theme: ${themeSelectionLabel(choice.selection, choice.theme)}`);
     else rerender();
@@ -1162,7 +1213,7 @@ async function runTuiSession(
     if (changes && state.mcpChanging) throw new Error("MCP connections are already being updated.");
     if (changes) { state.mcpChanging = true; rerender(); }
     try {
-      return await mcpCommand(args, { manager: runtime.mcpClient, servers: runtime.config.mcp.servers, configPath: runtime.configPath, mode: state.mode, root: process.cwd(), signal,
+      return await mcpCommand(args, { manager: runtime.mcpClient, config: runtime.mcpConfig, mode: state.mode, root: process.cwd(), signal,
         busy: state.busy || inputQueue.active || runtime.orchestrator.subagents.listWorkers().some((worker) => ["queued", "preparing", "running", "finalizing"].includes(worker.status)) || btwTurns.some((turn) => turn.status === "running") });
     } finally {
       if (changes) { state.mcpChanging = false; void inputQueue.drain(); }
@@ -1349,23 +1400,84 @@ async function runTuiSession(
       rerender();
     },
     report: state.report,
-    mcpMenu: state.mcpOpen ? { changing: state.mcpChanging, authServer: state.mcpAuthServer, servers: Object.entries(runtime.config.mcp.servers).map(([name, config]) => ({
-      name, transport: config.transport, command: config.command, args: config.args, url: config.url, enabled: config.enabled,
-      status: !config.enabled ? "disabled" as const : runtime.mcpClient.status(name).phase,
-      tools: runtime.mcpClient.toolNames(name),
-      cachedTools: runtime.mcpClient.status(name).cachedTools,
-      stale: runtime.mcpClient.status(name).stale,
-      catalogRevision: runtime.mcpClient.status(name).revision,
-      capabilities: runtime.mcpClient.listServers().includes(name) ? runtime.mcpClient.capabilities(name) : runtime.mcpClient.status(name).cachedCapabilities,
-      auth: runtime.mcpClient.authStatus(name, config),
-      error: runtime.mcpClient.failure(name) ? runtime.mcpClient.listServers().includes(name) ? "Catalog refresh failed. Reconnect to refresh." : "Connection failed. Check server availability and credentials." : undefined,
-    })), onBrowse: (query: McpCatalogQuery, signal: AbortSignal) => mcpCatalogView(query, { manager: runtime.mcpClient, mode: state.mode, root: process.cwd(), signal }),
+    mcpMenu: state.mcpOpen ? {
+      changing: state.mcpChanging,
+      authServer: state.mcpAuthServer,
+      addScopes: runtime.mcpConfig.addScopes,
+      initialAddScope: state.mcpAddScope,
+      diagnostics: runtime.mcpConfig.diagnostics.map((item) => item.message),
+      servers: Object.entries(runtime.config.mcp.servers).map(([name, config]) => ({
+        name,
+        scope: runtime.mcpConfig.scope(name) ?? "config",
+        sourceLabel: runtime.mcpConfig.sourceLabel(name),
+        sourcePath: runtime.mcpConfig.sourcePath(name),
+        missingEnv: runtime.mcpConfig.missingEnvVars(name),
+        logs: runtime.mcpClient.logs(name),
+        transport: config.transport,
+        command: config.command,
+        args: config.args,
+        url: config.url,
+        enabled: config.enabled,
+        status: !config.enabled ? "disabled" as const : runtime.mcpClient.status(name).phase,
+        tools: runtime.mcpClient.toolNames(name),
+        toolDetails: runtime.mcpClient.toolInfos(name).map((info) => ({
+          publishedName: info.publishedName,
+          name: info.name,
+          description: info.description,
+          readOnly: info.readOnly,
+          destructive: info.annotations?.destructiveHint,
+          requiredParams: Array.isArray(info.inputSchema.required)
+            ? info.inputSchema.required.filter((entry): entry is string => typeof entry === "string")
+            : undefined,
+        })),
+        cachedTools: runtime.mcpClient.status(name).cachedTools,
+        stale: runtime.mcpClient.status(name).stale,
+        catalogRevision: runtime.mcpClient.status(name).revision,
+        capabilities: runtime.mcpClient.listServers().includes(name) ? runtime.mcpClient.capabilities(name) : runtime.mcpClient.status(name).cachedCapabilities,
+        auth: runtime.mcpClient.authStatus(name, config),
+        error: runtime.mcpClient.failure(name),
+      })),
+      onBrowse: (query: McpCatalogQuery, signal: AbortSignal) => mcpCatalogView(query, { manager: runtime.mcpClient, mode: state.mode, root: process.cwd(), signal }),
       onSelectSkill: (server: string, uri: string, signal: AbortSignal) => executeMcpCommand(`skill ${server} ${uri}`, signal),
-      onAuthenticate: (server: string, action: McpAuthAction, storage?: "native" | "session", signal?: AbortSignal) => executeMcpCommand([action, server, storage].filter(Boolean).join(" "), signal) } : undefined,
-    onMcpClose: () => { state.mcpOpen = false; state.mcpAuthServer = undefined; rerender(); },
+      onAuthenticate: (server: string, action: McpAuthAction, storage?: "native" | "session", signal?: AbortSignal) => executeMcpCommand([action, server, storage].filter(Boolean).join(" "), signal),
+    } : undefined,
+    onMcpClose: () => { state.mcpOpen = false; state.mcpAddScope = undefined; state.mcpAuthServer = undefined; rerender(); },
+    pluginsMenu: state.pluginsOpen ? {
+      records: runtime.plugins.records,
+      onToggle: (name: string, enabled: boolean) => {
+        void (async () => {
+          await savePluginDisabled(runtime.configPath, name, !enabled);
+          await runtime.orchestrator.pluginManager.setDisabled(name, !enabled);
+          syncPluginAutocomplete();
+          setNotice(`Plugin ${name}: ${enabled ? "enabled" : "disabled"}`, 5000);
+          rerender();
+        })().catch((error) => {
+          setNotice(`Could not toggle plugin ${name}: ${error instanceof Error ? error.message : String(error)}`, 8000);
+          rerender();
+        });
+      },
+      onReload: () => {
+        void runtime.orchestrator.reloadPlugins({ trustProject: isWorkspaceTrusted }).then((report) => {
+          syncPluginAutocomplete();
+          setNotice(`Plugins reloaded: ${report.loaded.length} active, ${report.failed.length} failed`, 5000);
+          rerender();
+        }).catch((error) => {
+          setNotice(`Plugin reload failed: ${error instanceof Error ? error.message : String(error)}`, 8000);
+          rerender();
+        });
+      },
+    } : undefined,
+    onPluginsClose: () => { state.pluginsOpen = false; rerender(); },
     onMcpAction: async (action: McpMenuAction) => {
-      const args = [action.kind, action.name, action.config ? JSON.stringify(action.config) : undefined].filter(Boolean).join(" ");
-      await executeMcpCommand(args);
+      const scope = action.kind === "add" && action.scope === "project" ? "--project" : undefined;
+      const args = [action.kind, scope, action.name, action.config ? JSON.stringify(action.config) : undefined].filter(Boolean).join(" ");
+      const result = await executeMcpCommand(args);
+      const lines = result.split("\n").filter(Boolean);
+      const errLine = action.name ? lines.find((entry) => entry.startsWith(`${action.name}: `)) : undefined;
+      if (action.kind === "reload") {
+        return errLine ?? (action.name ? `Reloaded ${action.name}.` : "Reloaded MCP servers.");
+      }
+      return errLine ?? lines[0];
     },
     onReportClose: () => {
       state.report = undefined;
@@ -1405,9 +1517,7 @@ async function runTuiSession(
     layout: runtime.config.ui.layout,
     onLayoutChange: (layout: UiLayout) => {
       runtime.config.ui.layout = layout;
-      appearanceSave = appearanceSave.then(() => saveUiLayout(runtime.configPath, layout)).catch((error) => {
-        setNotice(`Could not save layout: ${error instanceof Error ? error.message : String(error)}`, 8000);
-      });
+      queueUiConfigSave(() => saveUiLayout(runtime.configPath, layout), "layout", 8000);
       rerender();
     },
     memoryEnabled: runtime.config.memory.enabled,
@@ -1437,9 +1547,7 @@ async function runTuiSession(
     },
     onAnimationsChange: (enabled: boolean) => {
       runtime.config.ui.animations = enabled;
-      void saveAnimations(runtime.configPath, enabled).catch((error) => {
-        setNotice(`Could not save animations: ${error instanceof Error ? error.message : String(error)}`, 8000);
-      });
+      queueUiConfigSave(() => saveAnimations(runtime.configPath, enabled), "animations", 8000);
       rerender();
     },
     modeSteps: {
@@ -1549,15 +1657,7 @@ async function runTuiSession(
       setNotice(`${mode} mode now uses ${provider} / ${model}`);
     },
     onModeReasoningChange: (mode: ConfigMode, reasoning: string) => {
-      state.reasoningByMode[mode] = reasoning as ReasoningEffortLevel;
-      if (state.mode === mode) state.reasoningEffort = reasoning as ReasoningEffortLevel;
-      runtime.router.setModeReasoning(mode, reasoning);
-      void saveModeReasoning(runtime.configPath, mode, reasoning).catch((error) => {
-        setNotice(
-          `Could not save reasoning: ${error instanceof Error ? error.message : String(error)}`,
-          6000,
-        );
-      });
+      applyModeReasoning(mode, reasoning);
       setNotice(`${mode} mode thinking effort: ${reasoning}`);
     },
     paletteOpen: state.paletteOpen,
@@ -1579,17 +1679,9 @@ async function runTuiSession(
       applyThemeSelection(nextTheme, false);
     },
     reasoningEffort: state.reasoningEffort,
-    onReasoningEffortChange: (effort: ReasoningEffortLevel) => {
-      state.reasoningEffort = effort;
-      state.reasoningByMode[state.mode] = effort;
-      runtime.router.setModeReasoning(state.mode, effort);
-      void saveModeReasoning(runtime.configPath, state.mode, effort).catch((error) => {
-        setNotice(
-          `Could not save reasoning: ${error instanceof Error ? error.message : String(error)}`,
-          6000,
-        );
-      });
-      pushEntry("system", `model reasoning level set to: ${effort}`);
+    onReasoningEffortChange: (effort: ReasoningEffortLevel, source?: "shortcut") => {
+      applyModeReasoning(state.mode, effort);
+      if (source !== "shortcut") pushEntry("system", `model reasoning level set to: ${effort}`);
       rerender();
     },
     onResumeSession: (sessionId: string) => {
@@ -1791,6 +1883,14 @@ async function runTuiSession(
     onTrustWorkspace: () => {
       isWorkspaceTrusted = true;
       trustManager.trust(root);
+      void runtime.startMcp();
+      void runtime.trustProjectPlugins().then((report) => {
+        syncPluginAutocomplete();
+        if (report.loaded.length > 0 || report.failed.length > 0) {
+          setNotice(`Plugins updated: ${report.loaded.length} active, ${report.failed.length} failed`, 6000);
+        }
+        rerender();
+      });
       rerender();
     },
     onExitWorkspace: () => {
@@ -1823,9 +1923,6 @@ async function runTuiSession(
     backgroundJobs.refresh();
     instance.rerender(React.createElement(OrchivoxApp, view()));
   };
-  const unsubscribeCapabilities = runtime.router.onCapabilitiesChanged(rerender);
-  const unsubscribeMcpAuth = runtime.mcpClient.onAuthChange(rerender);
-  const unsubscribeMcpLifecycle = runtime.mcpClient.subscribe(() => { refreshSkillDiagnostics(); rerender(); });
   const renderStreamFrame = (): void => {
     const startedAt = performance.now();
     rerender();
@@ -1835,6 +1932,16 @@ async function runTuiSession(
       live_chars: state.streamingText.length, live_tools: state.liveEntry?.toolCalls?.length ?? 0,
     });
   };
+  const unsubscribeCapabilities = runtime.router.onCapabilitiesChanged(() => terminalRenderer.clock.request(renderStreamFrame));
+  const unsubscribeMcpAuth = runtime.mcpClient.onAuthChange(() => terminalRenderer.clock.request(renderStreamFrame));
+  const unsubscribeMcpLifecycle = runtime.mcpClient.subscribe((kind) => {
+    if (kind === "log") {
+      if (state.mcpOpen) terminalRenderer.clock.request(renderStreamFrame);
+      return;
+    }
+    refreshSkillDiagnostics();
+    terminalRenderer.clock.request(renderStreamFrame);
+  });
   const unsubscribeBtw = runtime.orchestrator.btw.subscribe((turn) => {
     if (shuttingDown || turn.sessionId !== state.sessionId) return;
     const index = btwTurns.findIndex((entry) => entry.id === turn.id);
@@ -2621,17 +2728,7 @@ async function runTuiSession(
         if (targetReasoning === "med") targetReasoning = "medium";
         const options = runtime.router.reasoningOptionsForMode(state.mode);
         if (targetReasoning && options.includes(targetReasoning)) {
-          state.reasoningByMode[state.mode] = targetReasoning as ReasoningEffortLevel;
-          state.reasoningEffort = state.reasoningByMode[state.mode];
-          runtime.router.setModeReasoning(state.mode, targetReasoning);
-          void saveModeReasoning(runtime.configPath, state.mode, targetReasoning).catch(
-            (error) => {
-              setNotice(
-                `Could not save reasoning: ${error instanceof Error ? error.message : String(error)}`,
-                6000,
-              );
-            },
-          );
+          applyModeReasoning(state.mode, targetReasoning);
           setNotice(`Thinking effort: ${targetReasoning}`);
         } else if (!targetReasoning) {
           setNotice(
@@ -2718,7 +2815,11 @@ async function runTuiSession(
       case "/doctor": {
         const report = await formatDoctor();
         checkSession();
-        pushEntry("system", report);
+        const mcpDiagnostics = runtime.mcpConfig.diagnostics.map((entry) => `- ${entry.message}`);
+        const full = mcpDiagnostics.length > 0
+          ? `${report}\n\nMCP config diagnostics:\n${mcpDiagnostics.join("\n")}`
+          : report;
+        pushEntry("system", full);
         break;
       }
       case "/update": {
@@ -2984,8 +3085,20 @@ async function runTuiSession(
         break;
       }
       case "/mcp": {
-        if (!args.trim()) { state.mcpOpen = true; state.mcpAuthServer = undefined; break; }
-        const [mcpAction, mcpServer] = args.trim().split(/\s+/);
+        const [mcpAction, mcpServer, remaining] = args.trim().split(/\s+/, 3);
+        if (!mcpAction) { state.mcpOpen = true; state.mcpAuthServer = undefined; break; }
+        const scope = mcpServer === "--project" ? "project" : mcpServer === "--global" ? "global" : undefined;
+        if (mcpAction === "add" && (!mcpServer || (scope && !remaining))) {
+          const target = scope ?? runtime.mcpConfig.addScopes[0];
+          if (!runtime.mcpConfig.addScopes.includes(target)) {
+            setNotice("That MCP scope is unavailable with the selected config file.", 8000);
+            break;
+          }
+          state.mcpAddScope = target;
+          state.mcpAuthServer = undefined;
+          state.mcpOpen = true;
+          break;
+        }
         if (mcpAction === "login" && Object.hasOwn(runtime.config.mcp.servers, mcpServer)) { state.mcpOpen = true; state.mcpAuthServer = mcpServer; rerender(); }
         try {
           const text = await executeMcpCommand(args);
@@ -2996,8 +3109,172 @@ async function runTuiSession(
         break;
       }
       case "/plugins": {
-        const list = runtime.plugins.loaded.join(", ") || "none";
-        pushEntry("system", `active plugins: ${list}`);
+        const tokens = splitCliArgs(args.trim());
+        const action = (tokens[0] ?? "").toLowerCase();
+        if (!action) {
+          state.pluginsOpen = true;
+          rerender();
+          break;
+        }
+        if (action === "list") {
+          const report = runtime.plugins;
+          const lines: string[] = [
+            `Plugins (${report.loaded.length} active, ${report.disabled.length} disabled, ${report.deferred.length} deferred, ${report.failed.length} failed):`,
+          ];
+          for (const rec of report.records) {
+            const parts = [
+              rec.tools.length ? `${rec.tools.length} tool(s)` : "",
+              rec.commands.length ? `${rec.commands.length} cmd(s)` : "",
+              rec.agents.length ? `${rec.agents.length} agent(s)` : "",
+              rec.hooks.length ? `${rec.hooks.length} hook(s)` : "",
+            ].filter(Boolean).join(", ");
+            const detail = rec.error
+              ? `error: ${rec.error}`
+              : rec.status === "deferred_untrusted"
+                ? "deferred until workspace is trusted"
+                : parts || rec.description || "no contributions";
+            lines.push(`- ${rec.name} [${rec.status}] (${rec.runtime}/${rec.scope}): ${detail}`);
+          }
+          pushEntry("system", lines.join("\n"));
+          break;
+        }
+        if (action === "inspect") {
+          const targetName = tokens[1];
+          if (!targetName) {
+            setNotice("Usage: /plugins inspect <name>", 6000);
+            break;
+          }
+          const rec = runtime.orchestrator.pluginManager.getRecord(targetName);
+          if (!rec) {
+            return commandFailed("Plugin inspect failed", `Unknown plugin "${targetName}".`);
+          }
+          state.report = {
+            title: `Plugin: ${rec.name}`,
+            text: [
+              `Name        : ${rec.name}${rec.version ? ` v${rec.version}` : ""}`,
+              `Status      : ${rec.status}`,
+              `Runtime     : ${rec.runtime}`,
+              `Scope       : ${rec.scope}`,
+              `Path        : ${rec.path}`,
+              `Description : ${rec.description ?? "-"}`,
+              `Tools       : ${rec.tools.join(", ") || "none"}`,
+              `Commands    : ${rec.commands.map((c) => (c.startsWith("/") ? c : `/${c}`)).join(", ") || "none"}`,
+              `Agents      : ${rec.agents.map((a) => `@${a}`).join(", ") || "none"}`,
+              `Hooks       : ${rec.hooks.join(", ") || "none"}`,
+              `Instructions: ${rec.instructionsCount}`,
+              ...(rec.error ? [`Error       : ${rec.error}`] : []),
+              ...(rec.logs.length > 0 ? ["", "Recent logs:", ...rec.logs] : []),
+            ].join("\n"),
+          };
+          rerender();
+          break;
+        }
+        if (action === "reload") {
+          if (state.busy) {
+            setNotice("Cancel the running turn before reloading plugins.", 8000);
+            break;
+          }
+          const report = await runtime.orchestrator.reloadPlugins({ trustProject: isWorkspaceTrusted });
+          syncPluginAutocomplete();
+          checkSession();
+          const summary = `plugins reloaded: ${report.loaded.length} active, ${report.failed.length} failed`;
+          pushEntry("system", report.failed.length > 0
+            ? `${summary}\n${report.failed.map((f) => `- ${f.file}: ${f.error}`).join("\n")}`
+            : summary);
+          setNotice(summary, 5000);
+          break;
+        }
+        if (action === "enable" || action === "disable") {
+          const targetName = tokens[1];
+          if (!targetName) {
+            setNotice(`Usage: /plugins ${action} <name>`, 6000);
+            break;
+          }
+          const enable = action === "enable";
+          try {
+            await savePluginDisabled(runtime.configPath, targetName, !enable);
+            const report = await runtime.orchestrator.pluginManager.setDisabled(targetName, !enable);
+            syncPluginAutocomplete();
+            checkSession();
+            const text = `plugin ${targetName} ${enable ? "enabled" : "disabled"} (${report.loaded.length} active)`;
+            pushEntry("system", text);
+            setNotice(text, 5000);
+          } catch (error) {
+            return commandFailed(`Plugin ${action} failed`, error);
+          }
+          break;
+        }
+        if (action === "init") {
+          const rest = tokens.slice(1);
+          const isGlobal = rest.includes("--global") || rest.includes("-g");
+          const isPython = rest.includes("--python");
+          const name = rest.find((token) => !token.startsWith("-"));
+          if (!name) {
+            setNotice("Usage: /plugins init <name> [--global] [--python]", 7000);
+            break;
+          }
+          try {
+            const targetDir = isGlobal
+              ? runtime.orchestrator.pluginManager.getGlobalPluginsDir()
+              : runtime.orchestrator.pluginManager.getProjectPluginsDir();
+            const created = await scaffoldPlugin({
+              name,
+              targetDir,
+              runtime: isPython ? "python" : "ts",
+            });
+            await runtime.orchestrator.reloadPlugins({ trustProject: isWorkspaceTrusted });
+            syncPluginAutocomplete();
+            checkSession();
+            pushEntry(
+              "system",
+              `Created ${isPython ? "Python JSON-RPC" : "TypeScript"} plugin "${created.name}":\n${created.files.map((f) => `- ${f}`).join("\n")}`,
+            );
+            setNotice(`Created plugin "${created.name}"`, 5000);
+          } catch (error) {
+            return commandFailed("Plugin init failed", error);
+          }
+          break;
+        }
+        if (action === "install") {
+          const rest = tokens.slice(1);
+          const scope = rest.includes("--global") || rest.includes("-g") ? "global" : "project";
+          const source = rest.find((token) => !token.startsWith("-"));
+          if (!source) {
+            setNotice("Usage: /plugins install <path-or-git-url> [--global|--project]", 7000);
+            break;
+          }
+          try {
+            const installed = await runtime.orchestrator.pluginManager.install(source, { scope });
+            syncPluginAutocomplete();
+            checkSession();
+            pushEntry("system", `Installed plugin "${installed.name}" (${scope}) at ${installed.path}`);
+            setNotice(`Installed plugin "${installed.name}"`, 5000);
+          } catch (error) {
+            return commandFailed("Plugin install failed", error);
+          }
+          break;
+        }
+        if (action === "remove") {
+          const targetName = tokens[1];
+          if (!targetName) {
+            setNotice("Usage: /plugins remove <name>", 6000);
+            break;
+          }
+          try {
+            const removed = await runtime.orchestrator.pluginManager.remove(targetName);
+            syncPluginAutocomplete();
+            checkSession();
+            pushEntry("system", `Removed plugin "${targetName}" (${removed.removedPath})`);
+            setNotice(`Removed plugin "${targetName}"`, 5000);
+          } catch (error) {
+            return commandFailed("Plugin remove failed", error);
+          }
+          break;
+        }
+        pushEntry(
+          "system",
+          "Usage: /plugins [list | inspect <name> | init <name> [--global] [--python] | enable <name> | disable <name> | reload | install <src> [--global|--project] | remove <name>]",
+        );
         break;
       }
       case "/collab": {
@@ -3062,11 +3339,13 @@ async function runTuiSession(
           break;
         }
         const report = await runtime.orchestrator.reload();
+        const pluginReport = await runtime.orchestrator.reloadPlugins({ trustProject: isWorkspaceTrusted });
+        syncPluginAutocomplete();
         checkSession();
         pushEntry(
           "system",
           [
-            `reloaded ${report.skills} skills, ${report.commands} commands, ${report.agents} agents`,
+            `reloaded ${report.skills} skills, ${report.commands} commands, ${report.agents} agents, ${pluginReport.loaded.length} plugins`,
             report.rules ? "project rules on" : "no project rules",
             report.projectContext ? "project summary rebuilt" : "project summary unavailable",
           ].join(" · "),
@@ -3104,7 +3383,59 @@ async function runTuiSession(
         return;
       }
       default: {
+        const mcpPromptMatch = /^\/mcp:([A-Za-z0-9_-]+):(\S+)$/.exec(command);
+        if (mcpPromptMatch) {
+          const [, serverName, promptName] = mcpPromptMatch;
+          try {
+            let promptArgs: Record<string, string> | undefined;
+            const trimmedArgs = args.trim();
+            if (trimmedArgs.startsWith("{")) {
+              const parsed = JSON.parse(trimmedArgs) as Record<string, unknown>;
+              promptArgs = Object.fromEntries(Object.entries(parsed).map(([k, v]) => [k, String(v)]));
+            } else if (trimmedArgs.length > 0) {
+              promptArgs = {};
+              for (const pair of splitCliArgs(trimmedArgs)) {
+                const eq = pair.indexOf("=");
+                if (eq > 0) promptArgs[pair.slice(0, eq)] = pair.slice(eq + 1);
+              }
+              if (Object.keys(promptArgs).length === 0) promptArgs = undefined;
+            }
+            const view = await mcpCatalogView(
+              { kind: "prompts", server: serverName, action: "get", name: promptName, ...(promptArgs ? { arguments: promptArgs } : {}) },
+              { manager: runtime.mcpClient, mode: state.mode, root: process.cwd(), signal: run?.signal },
+            );
+            checkSession();
+            if (view.status === "error" || view.status === "unavailable" || view.status === "cancelled") {
+              pushEntry("system", view.text);
+              rerender();
+              return { status: "failed", reason: view.text };
+            }
+            return executeTurn(view.text, raw, undefined, attachments, { run });
+          } catch (error) {
+            return commandFailed(`MCP prompt ${serverName}:${promptName} failed`, error);
+          }
+        }
         try {
+          const pluginCmd = runtime.orchestrator.pluginManager.getCommand(command);
+          if (pluginCmd) {
+            const pluginResult = await runtime.orchestrator.pluginManager.executeCommand(command, args, {
+              workspaceRoot: root,
+              mode: state.mode,
+              sessionId: state.sessionId,
+              signal: run?.signal,
+            });
+            checkSession();
+            if (pluginResult?.kind === "prompt") {
+              return executeTurn(pluginResult.prompt, raw, pluginResult.agent, attachments, { run });
+            }
+            if (pluginResult?.kind === "error") {
+              return commandFailed(`plugin command /${command} failed`, pluginResult.text);
+            }
+            if (pluginResult?.text) {
+              pushEntry("system", pluginResult.text);
+            }
+            break;
+          }
           const customCmd = await runtime.orchestrator.customCommands.getCommand(command);
           checkSession();
           if (customCmd) {
@@ -3181,6 +3512,7 @@ async function runTuiSession(
       resolve({ selected: [], cancelled: true });
     }
     unsubscribeBtw();
+    runtime.orchestrator.setPluginNotifyListener(undefined);
     unsubscribeSubagentResults();
     unsubscribeSubagentActivity();
     terminalRenderer.clock.cancel(renderStreamFrame);
@@ -3202,7 +3534,7 @@ async function runTuiSession(
     instance.unmount();
     shutdownPromise = (async () => {
       await inputQueue.drain();
-      await appearanceSave;
+      await uiConfigSave;
       await relay?.close();
       await runtime.close();
     })();

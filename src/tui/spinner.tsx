@@ -11,10 +11,14 @@ import { ActivityText, shimmerColor, useAnimationFrame, useElapsedSeconds, useMo
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const PULSE_FRAMES = [
-  { glyph: "·", highlight: 0 },
-  { glyph: "◇", highlight: 0.55 },
-  { glyph: "✦", highlight: 1 },
-  { glyph: "◇", highlight: 0.55 },
+  { glyph: "·", highlight: 0.2 },
+  { glyph: "✢", highlight: 0.45 },
+  { glyph: "✳", highlight: 0.7 },
+  { glyph: "✶", highlight: 0.9 },
+  { glyph: "✻", highlight: 1 },
+  { glyph: "✽", highlight: 0.85 },
+  { glyph: "✻", highlight: 0.65 },
+  { glyph: "✶", highlight: 0.45 },
 ];
 
 export function useSpinner(active: boolean): string {
@@ -50,7 +54,7 @@ function PulseStatus({ text }: { text: string }): React.ReactElement {
   const theme = useTheme();
   const enabled = useMotion();
   const index = useAnimationFrame(true, PULSE_FRAMES.length, 90);
-  const frame = enabled ? PULSE_FRAMES[index] : PULSE_FRAMES[2];
+  const frame = enabled ? PULSE_FRAMES[index] : PULSE_FRAMES[4];
   const color = shimmerColor(theme.muted, theme.accent, theme.background, frame.highlight);
   return <Text color={theme.muted} wrap="truncate">
     <Text color={color} bold>{frame.glyph} </Text>

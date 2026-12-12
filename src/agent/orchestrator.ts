@@ -43,7 +43,7 @@ import {
   type LSPDiagnostic,
 } from "../ide/lsp-fixer";
 import { createSandboxScriptTool } from "../tools/sandbox-bridge";
-import { ToolRegistry, type AgentTool } from "../tools/registry";
+import { ToolRegistry, type AgentTool, type ToolConcurrency, type ToolResourceAccess } from "../tools/registry";
 import { PersistentShellTool } from "../tools/shell";
 import { detectShell, type ShellAdapter } from "../tools/shell-adapter";
 import { BackgroundProcessManager } from "../tools/bg-process";
@@ -69,6 +69,7 @@ import { registerWebTools, type WebSearchSession } from "../tools/web-reader";
 import {
   ChatRequestSchema,
   type AgentMode,
+  type ErrorEvent,
   type FinishReason,
   type Message,
   type StreamEvent,
@@ -113,6 +114,7 @@ import { abortableStream } from "../provider/abortable-stream";
 import { filterToolsForMode } from "./tool-set";
 import { CustomCommandEngine } from "./custom-commands";
 import { HookRunner, type PluginLoadReport } from "./hooks";
+import { PluginManager } from "../plugins/manager";
 import {
   GranularPermissionEngine,
   permissionRulesFromConfig,
@@ -204,6 +206,7 @@ export interface AgentOrchestratorOptions {
   lsp?: LSPClient;
   hashEditLifecycle?: HashlineLifecycle;
   repoRoot?: string;
+  globalPluginsDir?: string;
   /** Main-agent step cap. Omitted or 0 means run until the model stops. */
   maxTurns?: number;
   contextTokenBudget?: number;
@@ -325,6 +328,68 @@ export function partitionToolBatches(
   return batches;
 }
 
+export interface ScheduledToolDescriptor {
+  concurrency: ToolConcurrency;
+  access?: ToolResourceAccess;
+}
+
+/**
+ * Packs compatible calls into parallel waves without reordering dependencies.
+ * Disjoint-path edits can run together, while overlapping reads/writes,
+ * broad-workspace reads vs writes, and exclusive barriers stay serialized.
+ */
+export function scheduleToolBatches(
+  toolUses: readonly ToolUseBlock[],
+  describe: (call: ToolUseBlock) => ScheduledToolDescriptor,
+): ToolBatch[] {
+  const batches: ToolBatch[] = [];
+  let pending: ToolUseBlock[] = [];
+  let waveReads = new Set<string>();
+  let waveWrites = new Set<string>();
+  let waveHasBroadRead = false;
+
+  const flush = (): void => {
+    if (pending.length === 0) return;
+    batches.push({ mode: pending.length > 1 ? "parallel" : "sequential", calls: pending });
+    pending = [];
+    waveReads = new Set();
+    waveWrites = new Set();
+    waveHasBroadRead = false;
+  };
+
+  for (const block of toolUses) {
+    const { concurrency, access } = describe(block);
+    const reads = access?.reads ?? [];
+    const writes = access?.writes ?? [];
+    const broadRead = access?.broadRead === true;
+    const isBarrier = concurrency === "exclusive" && writes.length === 0;
+
+    if (isBarrier) {
+      flush();
+      batches.push({ mode: "sequential", calls: [block] });
+      continue;
+    }
+
+    const conflictsWrite =
+      writes.some((path) => waveReads.has(path) || waveWrites.has(path)) ||
+      (writes.length > 0 && waveHasBroadRead);
+    const conflictsRead = reads.some((path) => waveWrites.has(path));
+    const conflictsBroad = broadRead && waveWrites.size > 0;
+
+    if (conflictsWrite || conflictsRead || conflictsBroad) {
+      flush();
+    }
+
+    pending.push(block);
+    for (const path of reads) waveReads.add(path);
+    for (const path of writes) waveWrites.add(path);
+    if (broadRead) waveHasBroadRead = true;
+  }
+
+  flush();
+  return batches;
+}
+
 /** Runs tasks up to the limit, then rethrows the first failure. */
 export async function runWithConcurrency<T>(
   items: readonly T[],
@@ -360,6 +425,7 @@ export class AgentOrchestrator implements IAgentRunner {
   private readonly desktop: DesktopTools;
   readonly todos = new TodoEngine();
   readonly hooks: HookRunner;
+  readonly pluginManager: PluginManager;
   readonly advisor: AdvisorReviewer;
   readonly subagents: SubagentManager;
   readonly permissions: GranularPermissionEngine;
@@ -412,6 +478,7 @@ export class AgentOrchestrator implements IAgentRunner {
     (worker: SubagentWorkerState, text: string, message?: Message) => void
   >();
   private questionHandler: QuestionHandler | undefined;
+  private pluginNotifyListener: ((message: string) => void) | undefined;
   private requestedModeSwitch: AgentMode | undefined;
   private readonly sideTurns = new SideTurnRunner();
   readonly btw: BtwService;
@@ -481,6 +548,17 @@ export class AgentOrchestrator implements IAgentRunner {
       adapter: this.shellAdapter,
     });
     this.specialistAgents = new SpecialistAgentRegistry({ repoRoot: this.root });
+    this.pluginManager = new PluginManager({
+      registry: this.registry,
+      hooks: this.hooks,
+      specialistAgents: this.specialistAgents,
+      config: options.config?.plugins,
+      workspaceRoot: this.root,
+      globalPluginsDir: options.globalPluginsDir,
+      projectPluginsDir: join(this.root, ".agent", "plugins"),
+      dataDirRoot: join(resolveProjectState(this.root).dataDir, "plugin-data"),
+      onNotify: (message) => this.pluginNotifyListener?.(message),
+    });
     this.skills = new SkillRegistry({ repoRoot: this.root, maxBodyChars: this.skillMaxBodyChars });
     this.bgProcesses = new BackgroundProcessManager({
       defaultCwd: this.root,
@@ -493,7 +571,11 @@ export class AgentOrchestrator implements IAgentRunner {
       routingGuidance: () => `Specialist model roles: ${this.specialistAgents.listLoadedAgents().map((agent) => {
         const role = agent.roleModel;
         if (role !== "main" && role !== "fast" && role !== "advisor") return `@${agent.name}: invalid role`;
-        return `@${agent.name}: ${role} (${this.router.getRole(role) ? "configured" : "not configured"})`;
+        const direct = this.router.getRole(role);
+        if (direct) return `@${agent.name}: ${role} (configured)`;
+        return this.router.getRole("main")
+          ? `@${agent.name}: ${role} (fallback to active/main model)`
+          : `@${agent.name}: ${role} (not configured)`;
       }).join("; ")}.`,
       timeoutSeconds: () => this.config?.orchestration?.worker_timeout_seconds ?? 0,
       maxConcurrent: () => this.config?.orchestration?.max_concurrent_workers ?? 4,
@@ -584,12 +666,12 @@ export class AgentOrchestrator implements IAgentRunner {
   }
 
   /**
-   * Local runtimes stay sequential unless the profile opts in with
+   * Ollama local runtimes stay sequential unless the profile opts in with
    * parallel_tool_calls, because small local models emit tool calls one at a
    * time and interleave their results poorly.
    */
   private prefersSequentialTools(provider: string | undefined, model: string | undefined): boolean {
-    if (!provider) return true;
+    if (!provider) return false;
     const explicit = model
       ? this.config?.providers[provider]?.model_capabilities?.[model]?.parallel_tool_calls
       : undefined;
@@ -602,10 +684,19 @@ export class AgentOrchestrator implements IAgentRunner {
     capabilities: { tool_calling: boolean; parallel_tool_calls: boolean },
     provider?: string,
     model?: string,
+    parseErrorIds?: ReadonlySet<string>,
+    workspaceRoot = this.root,
   ): ToolBatch[] {
     const enabled = calls.length > 1 && capabilities.tool_calling && capabilities.parallel_tool_calls && !this.prefersSequentialTools(provider, model);
     return enabled
-      ? partitionToolBatches(calls, (block) => this.registry.concurrencyFor({ id: block.id, name: block.name, arguments: block.input }) === "shared")
+      ? scheduleToolBatches(calls, (block) => {
+          if (parseErrorIds?.has(block.id)) return { concurrency: "shared" };
+          const call: ToolCall = { id: block.id, name: block.name, arguments: block.input };
+          return {
+            concurrency: this.registry.concurrencyFor(call),
+            access: this.registry.resourceAccessFor(call, workspaceRoot),
+          };
+        })
       : calls.map((block) => ({ mode: "sequential", calls: [block] }));
   }
 
@@ -685,7 +776,11 @@ export class AgentOrchestrator implements IAgentRunner {
     }
   }
 
-  async initialize(): Promise<PluginLoadReport> {
+  setPluginNotifyListener(listener: ((message: string) => void) | undefined): void {
+    this.pluginNotifyListener = listener;
+  }
+
+  async initialize(options: { trustProject?: boolean } = {}): Promise<PluginLoadReport> {
     await this.customCommands.loadCommands({ reset: true });
     await this.specialistAgents.ensureDefaults();
     await this.skills.load(true);
@@ -693,7 +788,21 @@ export class AgentOrchestrator implements IAgentRunner {
     this.projectContext = await loadProjectContext(this.root);
     const branch = await runGit(this.root, ["rev-parse", "--abbrev-ref", "HEAD"], { allowFailure: true });
     this.branch = branch.exitCode === 0 ? branch.stdout.trim() || undefined : undefined;
-    return this.hooks.loadUserPlugins(this.registry);
+    const report = await this.pluginManager.loadAll({ trustProject: options.trustProject ?? true });
+    await this.hooks.runSessionStart({});
+    return report;
+  }
+
+  async loadProjectPlugins(): Promise<PluginLoadReport> {
+    return this.pluginManager.loadProjectPlugins();
+  }
+
+  async reloadPlugins(options?: { trustProject?: boolean }): Promise<PluginLoadReport> {
+    return this.pluginManager.reload(options);
+  }
+
+  async disposePlugins(): Promise<void> {
+    await this.pluginManager.dispose();
   }
 
   /**
@@ -1263,11 +1372,37 @@ export class AgentOrchestrator implements IAgentRunner {
           const spaceIdx = trimmed.indexOf(" ");
           const cmdName = (spaceIdx === -1 ? trimmed.slice(1) : trimmed.slice(1, spaceIdx)).trim();
           const rawArgs = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
-          const expanded = await this.customCommands.executeCommand(cmdName, rawArgs);
-          if (expanded) {
-            textBlock.text = expanded.prompt;
-            if (expanded.agent && !request.metadata?.agent) {
-              activeSpecialist = await this.specialistAgents.getAgent(expanded.agent);
+          const pluginCmdResult = await this.pluginManager.executeCommand(cmdName, rawArgs, {
+            workspaceRoot: this.root,
+            mode,
+            sessionId,
+            signal,
+          });
+          if (pluginCmdResult) {
+            if (pluginCmdResult.kind === "prompt") {
+              textBlock.text = pluginCmdResult.prompt;
+              if (pluginCmdResult.agent && !request.metadata?.agent) {
+                activeSpecialist = await this.specialistAgents.getAgent(pluginCmdResult.agent);
+              }
+            } else {
+              const msgText = pluginCmdResult.text || `Command /${cmdName} completed.`;
+              const reply = makeMessage(`${runId}-plugin-cmd`, "assistant", msgText);
+              sink({ type: "final_text", text: msgText });
+              sink(usageEvent(totals, true));
+              sink({ type: "done", finish_reason: pluginCmdResult.kind === "error" ? "error" : "stop" });
+              return {
+                message: reply,
+                usage: totals,
+                finish_reason: pluginCmdResult.kind === "error" ? "error" : "stop",
+              };
+            }
+          } else {
+            const expanded = await this.customCommands.executeCommand(cmdName, rawArgs);
+            if (expanded) {
+              textBlock.text = expanded.prompt;
+              if (expanded.agent && !request.metadata?.agent) {
+                activeSpecialist = await this.specialistAgents.getAgent(expanded.agent);
+              }
             }
           }
         }
@@ -1409,6 +1544,7 @@ export class AgentOrchestrator implements IAgentRunner {
         policy: skillAccess.policy,
         allowed: skillAccess.allowed,
       }),
+      pluginInstructions: this.pluginManager.getInstructions(),
       extra: request.system,
       autoDelegate,
       delegation: this.config?.orchestration?.delegation ?? "balanced",
@@ -1759,6 +1895,24 @@ export class AgentOrchestrator implements IAgentRunner {
     const retryAfterInternalDump = async (originalText: string): Promise<string> =>
       retryWithCorrection(originalText, SKILL_OUTPUT_CORRECTION);
 
+    const beforeTurn = await this.hooks.runBeforeTurn({
+      sessionId,
+      mode,
+      model: providerRef?.model,
+      userText: lastText,
+    });
+    if (beforeTurn.allowed === false) {
+      const blockedText = beforeTurn.reason ?? "Blocked by BeforeTurn hook.";
+      const reply = makeMessage(`${runId}-before-turn-blocked`, "assistant", blockedText);
+      sink({ type: "final_text", text: blockedText });
+      sink(usageEvent(totals, true));
+      sink({ type: "done", finish_reason: "stop" });
+      return { message: reply, usage: totals, finish_reason: "stop" };
+    }
+    if (beforeTurn.notes?.length) {
+      messages.push(makeMessage(`${runId}-before-turn-notes`, "system", beforeTurn.notes.join("\n")));
+    }
+
     for (let turn = 0; stepLimit === 0 || turn < stepLimit || toolBudgetExhausted; turn += 1) {
       // Run ownership also routes results for stateless callers without a session.
       {
@@ -1939,7 +2093,7 @@ export class AgentOrchestrator implements IAgentRunner {
             input_budget: inputBudget,
             buffer_tokens: bufferTokens,
           });
-          if (sessionId) {
+            if (sessionId) {
             const compactedAt = Date.now();
             try {
               this.database.saveCompaction(sessionId, {
@@ -1956,6 +2110,15 @@ export class AgentOrchestrator implements IAgentRunner {
             }
             refreshSkillState();
           }
+          await this.hooks.runOnCompaction({
+            sessionId,
+            mode,
+            metadata: {
+              trigger: requestSizeOverLimit ? "request_size" : "auto",
+              beforeTokens: compaction.beforeTokens,
+              afterTokens: compaction.afterTokens,
+            },
+          });
         }
       }
 
@@ -2030,6 +2193,7 @@ export class AgentOrchestrator implements IAgentRunner {
       }
       let turnError: string | undefined;
       let turnErrorCode: string | undefined;
+      let pendingParseErrorEvent: ErrorEvent | undefined;
       let contextOverflow = false;
       let errorSunk = false;
       let silentReasoningChars = 0;
@@ -2048,94 +2212,119 @@ export class AgentOrchestrator implements IAgentRunner {
           progressController.abort();
         }, this.maxSilentReasoningSeconds * 1000);
       };
-      resetProgress();
-      metrics.startProvider(providerRef?.provider, providerRef?.model, chatRequest.reasoning_effort);
-      try {
-      for await (const event of abortableStream(provider.streamChat(chatRequest, providerSignal), providerSignal)) {
-        metrics.providerEvent(event);
-        switch (event.type) {
-          case "token":
-            silentReasoningChars = 0;
-            resetProgress();
-            accumulator.addText(event.text);
-            sink(event);
-            break;
-          case "thinking_token":
-            silentReasoningChars += event.text.length;
-            // Reasoning is progress. The time guard only catches a provider
-            // that stops sending events entirely.
-            resetProgress();
-            accumulator.addThinking(event.text, event.signature);
-            sink(event);
-            if (
-              this.maxSilentReasoningChars > 0 &&
-              silentReasoningChars > this.maxSilentReasoningChars
-            ) {
-              reasoningStalled = true;
-            }
-            break;
-          case "tool_call_delta":
-            silentReasoningChars = 0;
-            resetProgress();
-            accumulator.addDelta(event);
-            sink(event);
-            break;
-          case "tool_call_ready":
-            silentReasoningChars = 0;
-            resetProgress();
-            accumulator.finishTool(event);
-            sink(event);
-            break;
-          case "usage":
-            lastUsage = event;
-            accumulateUsage(totals, event);
-            // Forward per-request usage so the status meter reflects the latest
-            // request instead of the whole turn.
-            sink({ ...event, turn_total: false });
-            if (event.prompt_tokens > 0) {
-              measuredContext = {
-                // The assistant reply is appended right after this request.
-                messageCount: requestMessageCount + 1,
-                usedTokens: event.prompt_tokens + event.completion_tokens,
-              };
-            }
-            break;
-          case "retry_scheduled":
-            sink(event);
-            break;
-          case "error": {
-            turnError = event.message;
-            turnErrorCode = event.code;
-            if (isContextOverflow(event.message, event.code)) contextOverflow = true;
-            // A recovered provider failure restarts the turn only when nothing was
-            // streamed yet, so the transcript never contains a half answer.
-            const canRetryTurn =
-              (event.code === "tool_arguments_parse_error" ? toolArgumentRetries < maxToolArgumentRetries && !finalStep : event.recoverable === true &&
-              !accumulator.hasOutput() &&
-              !contextOverflow &&
-              turnRetries < MAX_TURN_RETRIES);
-            if (!isAutoHandledProviderError(event.message) && !canRetryTurn) {
+      const beforeModel = await this.hooks.runBeforeModelCall({
+        sessionId,
+        mode,
+        model: providerRef?.model,
+        turn,
+      });
+      if (beforeModel.allowed === false) {
+        turnError = beforeModel.reason ?? "Blocked by BeforeModelCall hook.";
+        sink({ type: "error", code: "hook_blocked", message: turnError, recoverable: false });
+        errorSunk = true;
+      } else {
+        resetProgress();
+        metrics.startProvider(providerRef?.provider, providerRef?.model, chatRequest.reasoning_effort);
+        try {
+        for await (const event of abortableStream(provider.streamChat(chatRequest, providerSignal), providerSignal)) {
+          metrics.providerEvent(event);
+          switch (event.type) {
+            case "token":
+              silentReasoningChars = 0;
+              resetProgress();
+              accumulator.addText(event.text);
               sink(event);
-              errorSunk = true;
+              break;
+            case "thinking_token":
+              silentReasoningChars += event.text.length;
+              // Reasoning is progress. The time guard only catches a provider
+              // that stops sending events entirely.
+              resetProgress();
+              accumulator.addThinking(event.text, event.signature);
+              sink(event);
+              if (
+                this.maxSilentReasoningChars > 0 &&
+                silentReasoningChars > this.maxSilentReasoningChars
+              ) {
+                reasoningStalled = true;
+              }
+              break;
+            case "tool_call_delta":
+              silentReasoningChars = 0;
+              resetProgress();
+              accumulator.addDelta(event);
+              sink(event);
+              break;
+            case "tool_call_ready":
+              silentReasoningChars = 0;
+              resetProgress();
+              accumulator.finishTool(event);
+              sink(event);
+              break;
+            case "usage":
+              lastUsage = event;
+              accumulateUsage(totals, event);
+              // Forward per-request usage so the status meter reflects the latest
+              // request instead of the whole turn.
+              sink({ ...event, turn_total: false });
+              if (event.prompt_tokens > 0) {
+                measuredContext = {
+                  // The assistant reply is appended right after this request.
+                  messageCount: requestMessageCount + 1,
+                  usedTokens: event.prompt_tokens + event.completion_tokens,
+                };
+              }
+              break;
+            case "retry_scheduled":
+              sink(event);
+              break;
+            case "error": {
+              turnError = event.message;
+              turnErrorCode = event.code;
+              if (isContextOverflow(event.message, event.code)) contextOverflow = true;
+              if (event.code === "tool_arguments_parse_error") {
+                accumulator.addToolParseError(event);
+                pendingParseErrorEvent = event;
+                break;
+              }
+              // A recovered provider failure restarts the turn only when nothing was
+              // streamed yet, so the transcript never contains a half answer.
+              const canRetryTurn =
+                event.recoverable === true &&
+                !accumulator.hasOutput() &&
+                !contextOverflow &&
+                turnRetries < MAX_TURN_RETRIES;
+              if (!isAutoHandledProviderError(event.message) && !canRetryTurn) {
+                sink(event);
+                errorSunk = true;
+              }
+              break;
             }
-            break;
+            case "done":
+              finishReason = event.finish_reason;
+              break;
+            case "rule_violation":
+              sink(event);
+              break;
+            default:
+              break;
           }
-          case "done":
-            finishReason = event.finish_reason;
-            break;
-          case "rule_violation":
-            sink(event);
-            break;
-          default:
-            break;
+          if (reasoningStalled || timeStalled) break;
         }
-        if (reasoningStalled || timeStalled) break;
-      }
-      } catch (error) {
-        if (!providerSignal.aborted) throw error;
-      } finally {
-        metrics.finishProvider();
-        if (progressTimer) clearTimeout(progressTimer);
+        } catch (error) {
+          if (!providerSignal.aborted) throw error;
+        } finally {
+          metrics.finishProvider();
+          if (progressTimer) clearTimeout(progressTimer);
+        }
+        await this.hooks.runAfterModelCall({
+          sessionId,
+          mode,
+          model: providerRef?.model,
+          turn,
+          assistantText: accumulator.textOutput(),
+          error: turnError,
+        });
       }
       if (!lastUsage) totals.cost_incomplete = true;
 
@@ -2186,13 +2375,23 @@ export class AgentOrchestrator implements IAgentRunner {
         };
       }
 
-      if (turnErrorCode === "tool_arguments_parse_error" && !contextOverflow && !errorSunk && toolArgumentRetries < maxToolArgumentRetries && !finalStep) {
-        toolArgumentRetries++;
-        const reminder = toolArgumentRecoveryMessage(`${runId}-tool-arguments-${toolArgumentRetries}`);
-        messages.push(reminder);
-        persistConversationMessage(reminder);
-        sink({ type: "retry_scheduled", attempt: toolArgumentRetries, max_attempts: maxToolArgumentRetries, delay_ms: 0, reason: "Invalid tool arguments; requesting valid JSON. No tools from the rejected response were executed." });
-        continue;
+      if (turnErrorCode === "tool_arguments_parse_error" && !contextOverflow) {
+        if (!finalStep && accumulator.canIsolateParseErrors()) {
+          // Mixed batch: keep valid tool calls running and fail only malformed IDs per call.
+          turnError = undefined;
+          turnErrorCode = undefined;
+          pendingParseErrorEvent = undefined;
+        } else if (!errorSunk && toolArgumentRetries < maxToolArgumentRetries && !finalStep) {
+          toolArgumentRetries++;
+          const reminder = toolArgumentRecoveryMessage(`${runId}-tool-arguments-${toolArgumentRetries}`);
+          messages.push(reminder);
+          persistConversationMessage(reminder);
+          sink({ type: "retry_scheduled", attempt: toolArgumentRetries, max_attempts: maxToolArgumentRetries, delay_ms: 0, reason: "Invalid tool arguments; requesting valid JSON. No tools from the rejected response were executed." });
+          continue;
+        } else if (pendingParseErrorEvent && !errorSunk) {
+          sink(pendingParseErrorEvent);
+          errorSunk = true;
+        }
       }
 
       if (timeStalled || reasoningStalled) {
@@ -2526,6 +2725,15 @@ export class AgentOrchestrator implements IAgentRunner {
                 input_budget: inputBudget,
                 buffer_tokens: bufferTokens,
               });
+              await this.hooks.runOnCompaction({
+                sessionId,
+                mode,
+                metadata: {
+                  trigger: "output_limit",
+                  beforeTokens: compacted.beforeTokens,
+                  afterTokens: compacted.afterTokens,
+                },
+              });
             }
           }
           messages.push(
@@ -2610,7 +2818,22 @@ export class AgentOrchestrator implements IAgentRunner {
             recoverable: false,
           });
         }
-        await this.hooks.runOnStop({});
+        if (turnError) {
+          await this.hooks.runOnError({
+            sessionId,
+            mode,
+            model: providerRef?.model,
+            error: turnError,
+          });
+        }
+        await this.hooks.runAfterTurn({
+          sessionId,
+          mode,
+          model: providerRef?.model,
+          assistantText: textOf(finalMessage),
+          error: turnError,
+        });
+        await this.hooks.runOnStop({ sessionId, mode, model: providerRef?.model });
         if (signal?.reason instanceof TurnTimeLimitError) return stopForTime();
         const finalReason: FinishReason = turnError
           ? "error"
@@ -2650,12 +2873,41 @@ export class AgentOrchestrator implements IAgentRunner {
         return startedAt;
       };
 
+      let snapshotQueue = Promise.resolve();
+      const captureSerializedSnapshot = async (label: string): Promise<void> => {
+        const next = snapshotQueue.then(
+          () => this.snapshots.captureSnapshot(label),
+          () => this.snapshots.captureSnapshot(label),
+        );
+        snapshotQueue = next.then(() => undefined, () => undefined);
+        await next;
+      };
+
       const runTool = async (
         block: ToolUseBlock,
         toolStartedAt: number,
-      ): Promise<{ message: Message }> => {
+      ): Promise<{ message: Message; extraMessages?: Message[] }> => {
         const call: ToolCall = { id: block.id, name: block.name, arguments: block.input };
         const filePath = extractFilePath(call.arguments);
+        const parseErr = accumulator.parseErrorFor(block.id);
+        if (parseErr) {
+          const message = toolResultMessage(
+            call,
+            `Invalid JSON arguments for tool "${call.name}": ${parseErr.message}. Retry this call with valid JSON.`,
+            true,
+            runId,
+          );
+          sink({
+            type: "tool_end",
+            id: call.id,
+            name: call.name,
+            status: "error",
+            duration_ms: Date.now() - toolStartedAt,
+            file_path: filePath,
+            output: parseErr.message,
+          });
+          return { message };
+        }
         const readOffset =
           call.name === "read_file" && typeof call.arguments.offset === "number"
             ? call.arguments.offset
@@ -2756,7 +3008,13 @@ export class AgentOrchestrator implements IAgentRunner {
           return { message: blocked };
         }
 
-        const pre = await this.hooks.runPreToolUse({ toolName: call.name, args: call.arguments, filePath });
+        const pre = await this.hooks.runPreToolUse({
+          sessionId,
+          mode,
+          toolName: call.name,
+          args: call.arguments,
+          filePath,
+        });
         if (pre.allowed === false) {
           const blocked = toolResultMessage(call, `blocked: ${pre.reason ?? "pre tool use hook"}`, true, runId);
           sink({
@@ -2770,17 +3028,20 @@ export class AgentOrchestrator implements IAgentRunner {
           });
           return { message: blocked };
         }
+        const effectiveCall: ToolCall = pre.args ? { ...call, arguments: pre.args } : call;
+        const effectiveFilePath = extractFilePath(effectiveCall.arguments) ?? filePath;
 
-        const mutates = this.registry.get(call.name)?.readOnly === false;
-        const captureChange = Boolean(filePath && mutates && mode !== "plan" && call.name !== "move_file");
-        const beforeText = captureChange && filePath ? (await readTextFile(filePath)) ?? "" : undefined;
+        const extraMessages: Message[] = [];
+        const mutates = this.registry.get(effectiveCall.name)?.readOnly === false;
+        const captureChange = Boolean(effectiveFilePath && mutates && mode !== "plan" && effectiveCall.name !== "move_file");
+        const beforeText = captureChange && effectiveFilePath ? (await readTextFile(effectiveFilePath)) ?? "" : undefined;
         const hashEditOwnsSnapshot =
-          call.name === "hash_edit" && this.hashEditLifecycle?.onBeforeModify !== undefined;
-        if (filePath && mutates && mode !== "plan" && !hashEditOwnsSnapshot) {
-          const rulesText = await this.rules.getRulesForFile(filePath);
-          if (rulesText) messages.push(makeMessage(`turn-${turn}-rules`, "system", rulesText));
+          effectiveCall.name === "hash_edit" && this.hashEditLifecycle?.onBeforeModify !== undefined;
+        if (effectiveFilePath && mutates && mode !== "plan" && !hashEditOwnsSnapshot) {
+          const rulesText = await this.rules.getRulesForFile(effectiveFilePath);
+          if (rulesText) extraMessages.push(makeMessage(`turn-${turn}-rules`, "system", rulesText));
           try {
-            await this.snapshots.captureSnapshot(`before ${call.name} ${filePath}`);
+            await captureSerializedSnapshot(`before ${effectiveCall.name} ${effectiveFilePath}`);
           } catch (error) {
             sink({
               type: "thinking_token",
@@ -2793,33 +3054,33 @@ export class AgentOrchestrator implements IAgentRunner {
           ? permissionRulesFromConfig(activeSpecialist.permissions)
           : [];
         const result = await runWithTurnContext(
-          { ...currentTurnContext(), mode, toolCallId: call.id },
-          () => this.registry.run(call, mode, signal, agentRules),
+          { ...currentTurnContext(), mode, toolCallId: effectiveCall.id },
+          () => this.registry.run(effectiveCall, mode, signal, agentRules),
         );
-        if (call.name === "read_file" && readPath && !result.is_error) {
+        if (effectiveCall.name === "read_file" && readPath && !result.is_error) {
           await readFileCache.remember(readPath, readOffset, readLimit, this.root);
         }
         let content = toolContentText(result.content);
 
 
-        if (captureChange && filePath && beforeText !== undefined && call.name !== "move_file") {
-          const afterText = (await readTextFile(filePath)) ?? "";
+        if (captureChange && effectiveFilePath && beforeText !== undefined && effectiveCall.name !== "move_file") {
+          const afterText = (await readTextFile(effectiveFilePath)) ?? "";
           if (afterText !== beforeText) {
             const stats = countLineChanges(beforeText, afterText);
             sink({
               type: "file_change",
-              path: filePath,
+              path: effectiveFilePath,
               old_text: beforeText.slice(0, MAX_DIFF_CHARS),
               new_text: afterText.slice(0, MAX_DIFF_CHARS),
               additions: stats.additions,
               deletions: stats.deletions,
-              tool_call_id: call.id,
+              tool_call_id: effectiveCall.id,
             });
           }
         }
 
-        if (call.name === "move_file" && !result.is_error && mode !== "plan") {
-          for (const path of [call.arguments.sourcePath, call.arguments.destinationPath]) {
+        if (effectiveCall.name === "move_file" && !result.is_error && mode !== "plan") {
+          for (const path of [effectiveCall.arguments.sourcePath, effectiveCall.arguments.destinationPath]) {
             if (typeof path !== "string") continue;
             sink({
               type: "file_change",
@@ -2828,51 +3089,80 @@ export class AgentOrchestrator implements IAgentRunner {
               new_text: "",
               additions: 0,
               deletions: 0,
-              tool_call_id: call.id,
+              tool_call_id: effectiveCall.id,
             });
           }
         }
 
         const post = await this.hooks.runPostToolUse({
-          toolName: call.name,
-          args: call.arguments,
-          filePath,
+          sessionId,
+          mode,
+          toolName: effectiveCall.name,
+          args: effectiveCall.arguments,
+          filePath: effectiveFilePath,
           resultContent: content,
           isError: result.is_error,
         });
-        if (post.notes?.length) content = `${content}\n${post.notes.join("\n")}`;
+        if (typeof post.resultContent === "string") content = post.resultContent;
+        const hookNotes = [...(pre.notes ?? []), ...(post.notes ?? [])];
+        if (hookNotes.length) content = `${content}\n${hookNotes.join("\n")}`;
 
-        if (filePath) {
-          const diagnostics = this.pendingDiagnostics.get(filePath);
+        if (effectiveFilePath) {
+          const diagnostics = this.pendingDiagnostics.get(effectiveFilePath);
           if (diagnostics) {
-            this.pendingDiagnostics.delete(filePath);
+            this.pendingDiagnostics.delete(effectiveFilePath);
             content = `${content}\n${diagnostics}`;
           }
         }
 
         sink({
           type: "tool_end",
-          id: call.id,
-          name: call.name,
+          id: effectiveCall.id,
+          name: effectiveCall.name,
           status: toolEventStatus(result),
           outcome: result.outcome ? { ...result.outcome, data: undefined } : undefined,
           metadata: result.metadata,
           duration_ms: Date.now() - toolStartedAt,
-          file_path: filePath,
-          output: toolOutputPreview(call.name, toolResultText({ ...result, content }), result.is_error, result.outcome),
-          worker_ids: call.name === "spawn_subagents"
-            ? this.subagents.listWorkers().filter((worker) => worker.parentRunId === runId && worker.parentToolCallId === call.id).map((worker) => worker.id)
+          file_path: effectiveFilePath,
+          output: toolOutputPreview(effectiveCall.name, toolResultText({ ...result, content }), result.is_error, result.outcome),
+          worker_ids: effectiveCall.name === "spawn_subagents"
+            ? this.subagents.listWorkers().filter((worker) => worker.parentRunId === runId && worker.parentToolCallId === effectiveCall.id).map((worker) => worker.id)
             : undefined,
         });
-        const toolResult = toolResultMessage(call, { ...result, content }, result.is_error, runId);
-        if (call.name === "read_file" && typeof call.arguments.filePath === "string") await this.skills.refreshPath(call.arguments.filePath, this.root);
+        const toolResult = toolResultMessage(effectiveCall, { ...result, content }, result.is_error, runId);
+        if (effectiveCall.name === "read_file" && typeof effectiveCall.arguments.filePath === "string") {
+          await this.skills.refreshPath(effectiveCall.arguments.filePath, this.root);
+        }
         if (call.name === "skill" || call.name === "read_file") {
           await recordSkillEvidence(toolResult, call, this.skills.listDocuments(), this.root, explicitlyInvoked);
           if (toolResult.metadata?.skillLoads) skillStateDirty = true;
         }
         contextCheckpoint.decorate(call.id, toolResult);
         if (filePath && mutates && contract.advisor) this.advisor.scheduleReview();
-        return { message: toolResult };
+        return extraMessages.length > 0 ? { message: toolResult, extraMessages } : { message: toolResult };
+      };
+
+      const runSafeTool = async (
+        block: ToolUseBlock,
+        toolStartedAt: number,
+      ): Promise<{ message: Message; extraMessages?: Message[] }> => {
+        try {
+          return await runTool(block, toolStartedAt);
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          const call: ToolCall = { id: block.id, name: block.name, arguments: block.input };
+          const text = error instanceof Error ? error.message : String(error);
+          sink({
+            type: "tool_end",
+            id: call.id,
+            name: call.name,
+            status: "error",
+            duration_ms: Date.now() - toolStartedAt,
+            file_path: extractFilePath(call.arguments),
+            output: text,
+          });
+          return { message: toolResultMessage(call, `Tool execution error: ${text}`, true, runId) };
+        }
       };
 
       const recordToolResult = (block: ToolUseBlock, message: Message): void => {
@@ -2887,7 +3177,14 @@ export class AgentOrchestrator implements IAgentRunner {
         }
       };
 
-      const batches = this.toolBatches(toolUses, capabilities, providerRef?.provider, providerRef?.model);
+      const batches = this.toolBatches(
+        toolUses,
+        capabilities,
+        providerRef?.provider,
+        providerRef?.model,
+        accumulator.parseErrorIds(),
+        this.root,
+      );
 
       for (let batchIndex = 0; batchIndex < batches.length; batchIndex += 1) {
         const batch = batches[batchIndex];
@@ -2914,24 +3211,29 @@ export class AgentOrchestrator implements IAgentRunner {
           break;
         }
         if (batch.mode === "parallel") {
-          const outcomes: Array<{ message: Message }> = new Array(
+          const startedAt = batch.calls.map((block) => startTool(block));
+          const outcomes: Array<{ message: Message; extraMessages?: Message[] }> = new Array(
             batch.calls.length,
           );
-          await runWithConcurrency(batch.calls, this.config?.tools?.max_concurrent ?? 4, async (block, index) => {
-            outcomes[index] = await runTool(block, startTool(block));
+          await runWithConcurrency(batch.calls, this.config?.tools?.max_concurrent ?? 8, async (block, index) => {
+            outcomes[index] = await runSafeTool(block, startedAt[index]!);
           });
+          const pendingExtra: Message[] = [];
           for (const [index, outcome] of outcomes.entries()) {
             recordToolResult(batch.calls[index], outcome.message);
             messages.push(outcome.message);
             persistConversationMessage(outcome.message);
+            if (outcome.extraMessages?.length) pendingExtra.push(...outcome.extraMessages);
             refreshSkillState();
           }
+          for (const extra of pendingExtra) messages.push(extra);
           continue;
         }
-        const outcome = await runTool(batch.calls[0], startTool(batch.calls[0]));
+        const outcome = await runSafeTool(batch.calls[0], startTool(batch.calls[0]));
         recordToolResult(batch.calls[0], outcome.message);
         messages.push(outcome.message);
         persistConversationMessage(outcome.message);
+        if (outcome.extraMessages?.length) messages.push(...outcome.extraMessages);
         refreshSkillState();
       }
 
@@ -3085,7 +3387,7 @@ export class AgentOrchestrator implements IAgentRunner {
       return await this.executeSubagentAttempt(input, false, attemptState);
     } catch (error) {
       if (input.signal.aborted) throw error;
-      if ((this.config?.orchestration?.worker_fallback ?? "off") !== "main") throw error;
+      if ((this.config?.orchestration?.worker_fallback ?? "main") !== "main") throw error;
       const message = error instanceof Error ? error.message : String(error);
       if (classifyProviderFailure(message) !== "retryable") throw error;
       const mode = input.mode ?? "build";
@@ -3161,35 +3463,55 @@ export class AgentOrchestrator implements IAgentRunner {
         ? requestedRole
         : undefined;
     const mode = input.mode ?? "build";
-    const providerName =
-      input.provider ??
-      (role ? this.router.getRole(role)?.provider : this.router.getModeModel(mode)?.provider);
-    const resolvedModel =
-      input.model ??
-      (role ? this.router.getRole(role)?.model : this.router.getModeModel(mode)?.model);
+    const directRoleRef = role ? this.router.getRole(role) : undefined;
+    const resolvedRef =
+      input.provider && input.model
+        ? { provider: input.provider, model: input.model }
+        : directRoleRef ?? this.router.getModeModel(mode);
+    const providerName = resolvedRef?.provider;
+    const resolvedModel = resolvedRef?.model;
+    const usedFallback =
+      fallbackAttempt ||
+      Boolean(input.routeFallbackReason) ||
+      Boolean(role && !input.provider && !input.model && !directRoleRef && resolvedRef);
     const route: SubagentRouteInfo | undefined =
       providerName && resolvedModel
-        ? { provider: providerName, model: resolvedModel, fallback: fallbackAttempt }
+        ? { provider: providerName, model: resolvedModel, fallback: usedFallback }
         : undefined;
+    const fallbackNote =
+      input.routeFallbackReason ??
+      (role && !input.provider && !input.model && !directRoleRef && resolvedRef
+        ? `role "${role}" unconfigured; using active model ${resolvedRef.provider}/${resolvedRef.model}`
+        : undefined);
+    if (fallbackNote) input.onTranscript(`[route] ${fallbackNote}`);
     const provider =
-      input.provider && input.model
-        ? this.router.provider(input.provider, input.model)
+      providerName && resolvedModel
+        ? this.router.provider(providerName, resolvedModel)
         : role
           ? this.router.get(role)
           : this.router.getMode(mode);
     const capabilities =
-      input.provider && input.model
-        ? this.router.capabilitiesFor(input.provider, input.model)
+      providerName && resolvedModel
+        ? this.router.capabilitiesFor(providerName, resolvedModel)
         : role
           ? this.router.capabilitiesForRole(role)
           : this.router.capabilitiesForMode(mode);
-    const messages: Message[] = [];
+    const workerRoot = input.worktreePath ?? this.root;
     const scope = input.worktreePath
       ? `Work only inside this directory: ${input.worktreePath}\n\n`
       : "";
-    messages.push(makeMessage("subagent-task", "user", `${scope}${input.task}`));
+    let messages: Message[] = input.initialMessages?.length
+      ? [
+          ...input.initialMessages,
+          makeMessage(`subagent-continue-${Date.now().toString(36)}`, "user", `${scope}${input.task}`),
+        ]
+      : [makeMessage("subagent-task", "user", `${scope}${input.task}`)];
     const totals = zeroUsage();
-    if (turnContext) turnContext.onToolUsage = (event) => { accumulateUsage(totals, event); input.onUsage(event); };
+    const billWorkerUsage = (usage: Usage): void => {
+      accumulateUsage(totals, usage);
+      input.onUsage(usage);
+    };
+    if (turnContext) turnContext.onToolUsage = billWorkerUsage;
     if (turnContext) turnContext.onToolUsageMissing = () => { totals.cost_incomplete = true; };
     const activeTools = new Map<string, string>();
     const reportActiveTools = (detail?: string): void => {
@@ -3208,8 +3530,15 @@ export class AgentOrchestrator implements IAgentRunner {
     let workerBudgetWarned = false;
 
     const effectiveMode = specialist?.readOnly ? "plan" : input.mode ?? "build";
+    const modeReasoning = this.config?.modes?.[effectiveMode]?.reasoning;
+    const requestedReasoning =
+      effectiveMode === "plan" && role === "fast"
+        ? "low"
+        : (specialist?.thinkingBudget !== undefined && specialist.thinkingBudget >= 12_000) || role === "advisor"
+          ? "high"
+          : modeReasoning ?? "medium";
     const reasoningEffort = capabilities.reasoning
-      ? clampReasoningEffort(effectiveMode === "plan" && role === "fast" ? "low" : "medium", capabilities.reasoning_efforts)
+      ? clampReasoningEffort(requestedReasoning, capabilities.reasoning_efforts)
       : undefined;
     const refreshWorkerCatalog = () => {
       const snapshot = this.registry.snapshot(); if (turnContext) turnContext.toolCatalog = snapshot;
@@ -3253,8 +3582,13 @@ export class AgentOrchestrator implements IAgentRunner {
           input.onTranscript(`[skills] preload failed for ${name}: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
-      if (preloaded.length > 0) messages.unshift(...preloaded);
+      if (preloaded.length > 0) {
+        const existing = new Set(messages.map((message) => message.id));
+        const freshPreloads = preloaded.filter((message) => !existing.has(message.id));
+        insertBeforeLastUser(messages, freshPreloads);
+      }
     }
+    input.onMessagesSnapshot?.([...messages]);
     const workerInvoked = (document: SkillDocument): boolean =>
       workerPreloads.get(document.path) === document.version ||
       parseSkillMentions(input.task, this.skills).some((entry) => entry.path === document.path);
@@ -3309,104 +3643,399 @@ export class AgentOrchestrator implements IAgentRunner {
             },
           }
         : undefined;
-    for (let turn = 0; workerStepLimit === 0 || turn < workerStepLimit; turn += 1) {
-      if (input.signal.aborted) throw new Error("worker aborted");
-      tools = refreshWorkerCatalog();
-      if (workerStepLimit > 0 && turn === stepWarningAt) {
-        const remaining = workerStepLimit - turn;
-        appendSyntheticMessage(messages, "subagent-step-budget", workerStepBudgetNotice(remaining));
-        input.onTranscript(`[budget] ${remaining} worker model steps remaining.`);
-      }
-      for (const instruction of input.drainSteerings()) {
-        messages.push(makeMessage(`subagent-steer-${turn}`, "user", `Steering instruction: ${instruction}`));
-        input.onTranscript(`steering: ${instruction}`);
-      }
+    const readFileCache = new ReadFileCache();
+    const toolCallTracker = new ToolCallTracker(this.config?.limits?.max_repeated_calls ?? 0);
+    const maxWorkerToolArgRetries = this.config?.limits?.tool_argument_retries ?? 1;
+    let stepRetries = 0;
+    let stallRetries = 0;
+    let overflowRecoveries = 0;
+    let toolArgumentRetries = 0;
+    let lengthContinuations = 0;
+    let workerStepBudgetWarned = false;
 
-      const accumulator = new TurnAccumulator();
-      const turnTools = refreshWorkerTools();
-      const chatRequest = ChatRequestSchema.parse({
-        system: subagentSystem,
-        system_parts: subagentSystemParts,
-        messages,
-        tools: turnTools,
-        tool_choice: turnTools.length > 0 ? "auto" : "none",
-        max_tokens: subagentMaxTokens,
-        temperature: structuredResponseFormat ? 0 : undefined,
-        response_format: structuredResponseFormat,
-        reasoning_effort: reasoningEffort,
-      });
-      input.onProgress?.("Waiting for provider");
-      for await (const event of provider.streamChat(chatRequest, input.signal)) {
-        if (event.type === "token") {
-          input.onProgress?.("Answering");
-          accumulator.addText(event.text);
-          input.onTranscript(event.text);
-        } else if (event.type === "thinking_token") {
-          input.onProgress?.("Reasoning");
-          accumulator.addThinking(event.text, event.signature);
-        } else if (event.type === "tool_call_delta") {
-          input.onProgress?.("Preparing tool call");
-          accumulator.addDelta(event);
-        } else if (event.type === "tool_call_ready") {
-          input.onProgress?.("Tool call ready");
-          accumulator.finishTool(event);
-        } else if (event.type === "usage") {
-          accumulateUsage(totals, event);
-          input.onUsage(event);
-        } else if (event.type === "error") {
-          throw new Error(event.message);
-        } else if (event.type === "retry_scheduled") {
-          input.onProgress?.(`Provider retry ${event.attempt}/${event.max_attempts}`);
+    try {
+      for (let turn = 0; workerStepLimit === 0 || turn < workerStepLimit; turn += 1) {
+        if (input.signal.aborted) throw new Error("worker aborted");
+        tools = refreshWorkerCatalog();
+        const turnTools = refreshWorkerTools();
+        const contextWindow = effectiveContextWindow(capabilities) ?? this.contextTokenBudget;
+        const buffer = resolveCompactionBuffer(contextWindow, this.compactionConfig);
+        const overheadTokens = estimateTextTokens(subagentSystem) + estimateToolsTokens(turnTools);
+        const inputBudget = Math.max(1024, contextWindow - Math.max(subagentMaxTokens, buffer));
+
+        if (messages.length > 2 && this.compactionConfig.prune) {
+          const pruned = pruneToolOutput(messages, {
+            protectTokens: this.compactionConfig.prune_protect_tokens,
+            minTokens: this.compactionConfig.prune_min_tokens,
+          });
+          if (pruned.prunedResults > 0) {
+            messages = pruned.messages;
+            readFileCache.reset();
+            refreshWorkerSkills();
+          }
         }
-      }
+        if (messages.length > 2 && this.compactionConfig.auto) {
+          const compacted = await compactMessages(messages, {
+            onUsage: billWorkerUsage,
+            provider,
+            signal: input.signal,
+            contextWindow,
+            keepTokens: this.compactionConfig.keep_tokens,
+            buffer: this.compactionConfig.buffer,
+            reserveTokens: this.compactionConfig.reserve_tokens,
+            bufferTokens: this.compactionConfig.buffer_tokens,
+            bufferRatio: this.compactionConfig.buffer_ratio,
+            overheadTokens,
+            inputBudget,
+            previousSummary: extractSummary(messages),
+          });
+          if (compacted.didCompact) {
+            messages = compacted.messages;
+            readFileCache.reset();
+            refreshWorkerSkills();
+            input.onTranscript("[context] compacted worker history.");
+          }
+        }
 
-      if (input.signal.aborted) throw new Error("worker aborted");
-      const usedTokens = totals.prompt_tokens + totals.completion_tokens;
-      if (workerTokenLimit > 0 && usedTokens >= workerTokenLimit) {
-        throw new SubagentTokenBudgetError(workerTokenLimit);
-      }
-      if (
-        workerTokenLimit > 0 &&
-        !workerBudgetWarned &&
-        usedTokens >= Math.floor(workerTokenLimit * 0.8)
-      ) {
-        workerBudgetWarned = true;
-        input.onTranscript(
-          `[budget] ${usedTokens}/${workerTokenLimit} tokens used; finish the task soon.`,
-        );
-        input.onProgress?.(`Token budget ${usedTokens}/${workerTokenLimit}`);
-      }
-      const assistantMessage = accumulator.toMessage(`subagent-turn-${turn}`);
-      messages.push(assistantMessage);
-      const toolUses = assistantMessage.content.filter((block) => block.type === "tool_use");
-      if (toolUses.length === 0) {
-        return this.finishSubagent(input, accumulator.textOutput(), totals, route);
-      }
-      for (const batch of this.toolBatches(toolUses, capabilities, providerName, resolvedModel)) {
-        const outcomes: Message[] = new Array(batch.calls.length);
-        await runWithConcurrency(batch.calls, batch.mode === "parallel" ? this.config?.tools?.max_concurrent ?? 4 : 1, async (block, index) => {
+        if (workerStepLimit > 0 && !workerStepBudgetWarned && turn === stepWarningAt) {
+          workerStepBudgetWarned = true;
+          const remaining = workerStepLimit - turn;
+          appendSyntheticMessage(messages, "subagent-step-budget", workerStepBudgetNotice(remaining));
+          input.onTranscript(`[budget] ${remaining} worker model steps remaining.`);
+        }
+        for (const instruction of input.drainSteerings()) {
+          messages.push(makeMessage(`subagent-steer-${turn}`, "user", `Steering instruction: ${instruction}`));
+          input.onTranscript(`steering: ${instruction}`);
+        }
+
+        const accumulator = new TurnAccumulator();
+        const activeTurnTools = refreshWorkerTools();
+        const chatRequest = ChatRequestSchema.parse({
+          system: subagentSystem,
+          system_parts: subagentSystemParts,
+          messages,
+          tools: activeTurnTools,
+          tool_choice: activeTurnTools.length > 0 ? "auto" : "none",
+          max_tokens: subagentMaxTokens,
+          temperature: structuredResponseFormat ? 0 : undefined,
+          response_format: structuredResponseFormat,
+          reasoning_effort: reasoningEffort,
+        });
+
+        let turnError: string | undefined;
+        let turnErrorCode: string | undefined;
+        let turnErrorRecoverable = false;
+        let contextOverflow = false;
+        let finishReason: FinishReason = "stop";
+        let timeStalled = false;
+        const progressController = new AbortController();
+        const workerStreamSignal = AbortSignal.any([input.signal, progressController.signal]);
+        let progressTimer: ReturnType<typeof setTimeout> | undefined;
+        const resetProgress = (): void => {
+          if (progressTimer) clearTimeout(progressTimer);
+          progressTimer = setTimeout(() => {
+            timeStalled = true;
+            progressController.abort();
+          }, this.maxSilentReasoningSeconds * 1000);
+        };
+        resetProgress();
+        input.onProgress?.("Waiting for provider");
+        try {
+          for await (const event of abortableStream(provider.streamChat(chatRequest, workerStreamSignal), workerStreamSignal)) {
+            if (event.type === "token") {
+              resetProgress();
+              input.onProgress?.("Answering");
+              accumulator.addText(event.text);
+              input.onTranscript(event.text);
+            } else if (event.type === "thinking_token") {
+              resetProgress();
+              input.onProgress?.("Reasoning");
+              accumulator.addThinking(event.text, event.signature);
+            } else if (event.type === "tool_call_delta") {
+              resetProgress();
+              input.onProgress?.("Preparing tool call");
+              accumulator.addDelta(event);
+            } else if (event.type === "tool_call_ready") {
+              resetProgress();
+              input.onProgress?.("Tool call ready");
+              accumulator.finishTool(event);
+            } else if (event.type === "usage") {
+              resetProgress();
+              billWorkerUsage(event);
+            } else if (event.type === "error") {
+              resetProgress();
+              turnError = event.message;
+              turnErrorCode = event.code;
+              turnErrorRecoverable = event.recoverable === true;
+              if (isContextOverflow(event.message, event.code)) contextOverflow = true;
+              if (event.code === "tool_arguments_parse_error") {
+                accumulator.addToolParseError(event);
+              }
+            } else if (event.type === "retry_scheduled") {
+              resetProgress();
+              input.onProgress?.(`Provider retry ${event.attempt}/${event.max_attempts}`);
+            } else if (event.type === "done") {
+              finishReason = event.finish_reason;
+            }
+          }
+        } catch (error) {
+          if (!workerStreamSignal.aborted) throw error;
+        } finally {
+          if (progressTimer) clearTimeout(progressTimer);
+        }
+
+        if (input.signal.aborted) throw new Error("worker aborted");
+        const usedTokens = totals.prompt_tokens + totals.completion_tokens;
+        if (workerTokenLimit > 0 && usedTokens >= workerTokenLimit) {
+          throw new SubagentTokenBudgetError(workerTokenLimit);
+        }
+        if (
+          workerTokenLimit > 0 &&
+          !workerBudgetWarned &&
+          usedTokens >= Math.floor(workerTokenLimit * 0.8)
+        ) {
+          workerBudgetWarned = true;
+          input.onTranscript(
+            `[budget] ${usedTokens}/${workerTokenLimit} tokens used; finish the task soon.`,
+          );
+          input.onProgress?.(`Token budget ${usedTokens}/${workerTokenLimit}`);
+        }
+
+        if (timeStalled) {
+          if (stallRetries < 1 && !accumulator.hasOutput()) {
+            stallRetries += 1;
+            input.onTranscript("[retry] provider stream stalled; retrying step.");
+            input.onProgress?.("Retrying stalled step");
+            turn -= 1;
+            continue;
+          }
+          throw new Error(`Worker provider stream stalled after ${this.maxSilentReasoningSeconds}s without output.`);
+        }
+
+        if (contextOverflow && overflowRecoveries < 2) {
+          overflowRecoveries += 1;
+          const pruned = pruneToolOutput(messages, {
+            protectTokens: Math.min(this.compactionConfig.prune_protect_tokens, 10_000),
+            minTokens: 1_000,
+          });
+          if (pruned.prunedResults > 0) messages = pruned.messages;
+          let recovered = false;
+          try {
+            const share = OVERFLOW_SHRINK_STEPS[Math.min(overflowRecoveries, OVERFLOW_SHRINK_STEPS.length - 1)] ?? 0.5;
+            const forced = await compactMessages(messages, {
+              onUsage: billWorkerUsage,
+              provider,
+              signal: input.signal,
+              contextWindow,
+              keepTokens: Math.max(2_000, Math.floor(this.compactionConfig.keep_tokens * share)),
+              buffer: this.compactionConfig.buffer,
+              reserveTokens: this.compactionConfig.reserve_tokens,
+              bufferTokens: this.compactionConfig.buffer_tokens,
+              bufferRatio: this.compactionConfig.buffer_ratio,
+              overheadTokens,
+              previousSummary: extractSummary(messages),
+              force: true,
+            });
+            if (forced.didCompact) {
+              messages = forced.messages;
+              recovered = true;
+            }
+          } catch {
+            // Fall back to transcript reduction when summary compaction fails.
+          }
+          if (!recovered) {
+            const reduced = reduceTranscriptForOverflow(messages, overflowRecoveries);
+            const beforeBytes = estimateRequestBytes({ system: subagentSystem, messages, tools: activeTurnTools });
+            const afterBytes = estimateRequestBytes({ system: subagentSystem, messages: reduced, tools: activeTurnTools });
+            if (reduced.length < messages.length || afterBytes < beforeBytes) {
+              messages = reduced;
+              recovered = true;
+            }
+          }
+          if (recovered) {
+            readFileCache.reset();
+            refreshWorkerSkills();
+            input.onTranscript(`[context] compacted worker history after overflow (attempt ${overflowRecoveries}).`);
+            turn -= 1;
+            continue;
+          }
+        }
+
+        if (turnErrorCode === "tool_arguments_parse_error" && !contextOverflow) {
+          if (accumulator.canIsolateParseErrors()) {
+            turnError = undefined;
+            turnErrorCode = undefined;
+          } else if (toolArgumentRetries < maxWorkerToolArgRetries) {
+            toolArgumentRetries += 1;
+            messages.push(toolArgumentRecoveryMessage(`subagent-tool-arguments-${turn}-${toolArgumentRetries}`));
+            input.onTranscript("[retry] invalid tool arguments; requesting valid JSON.");
+            turn -= 1;
+            continue;
+          }
+        }
+
+        if (turnError && turnErrorRecoverable && !accumulator.hasOutput() && !contextOverflow && stepRetries < 1) {
+          stepRetries += 1;
+          input.onTranscript(`[retry] ${turnError}`);
+          input.onProgress?.("Retrying provider step");
+          turn -= 1;
+          continue;
+        }
+
+        if (turnError) {
+          throw new Error(turnError);
+        }
+
+        if (finishReason === "stop" && !accumulator.hasToolCalls() && accumulator.hasTextOutput() && activeTurnTools.length > 0) {
+          const recovered = parseTextToolCall(
+            accumulator.textOutput(),
+            activeTurnTools.map((tool) => tool.name),
+          );
+          if (recovered) {
+            accumulator.discardText();
+            accumulator.finishTool({
+              type: "tool_call_ready",
+              id: recovered.id,
+              name: recovered.name,
+              arguments: recovered.arguments,
+            });
+            finishReason = "tool_calls";
+          }
+        }
+
+        const assistantMessage = accumulator.toMessage(`subagent-turn-${turn}`);
+        messages.push(assistantMessage);
+        const toolUses = assistantMessage.content.filter((block) => block.type === "tool_use");
+        if (toolUses.length === 0) {
+          if (finishReason === "length" && lengthContinuations < MAX_OUTPUT_LIMIT_CONTINUES) {
+            lengthContinuations += 1;
+            messages.push({
+              ...makeMessage(`subagent-output-limit-${turn}-${lengthContinuations}`, "user", CONTINUE_AFTER_OUTPUT_LIMIT),
+              metadata: { synthetic: true },
+            });
+            continue;
+          }
+          return this.finishSubagent(input, accumulator.textOutput(), totals, route, messages);
+        }
+
+        const runWorkerTool = async (block: ToolUseBlock, label: string): Promise<Message> => {
           if (input.signal.aborted) throw new Error("worker aborted");
           const call: ToolCall = { id: block.id, name: block.name, arguments: block.input };
-          input.onTranscript(`[tool] ${call.name}`);
-          activeTools.set(call.id, toolDisplay(call.name).label);
+          const display = toolDisplay(call.name, call.arguments);
+          const startedAt = Date.now();
+          input.onTranscript(display.detail ? `[tool] ${call.name} ${display.detail}` : `[tool] ${call.name}`);
+          try {
+            const parseErr = accumulator.parseErrorFor(call.id);
+            if (parseErr) {
+              input.onTranscript(`[tool] ${call.name} error (${Date.now() - startedAt}ms)`);
+              return toolResultMessage(
+                call,
+                `Invalid JSON arguments for tool "${call.name}": ${parseErr.message}. Retry this call with valid JSON.`,
+                true,
+              );
+            }
+
+            const readPath =
+              call.name === "read_file" && typeof call.arguments.filePath === "string"
+                ? call.arguments.filePath
+                : undefined;
+            const readOffset =
+              call.name === "read_file" && typeof call.arguments.offset === "number"
+                ? call.arguments.offset
+                : 1;
+            const readLimit =
+              call.name === "read_file" && typeof call.arguments.limit === "number"
+                ? call.arguments.limit
+                : 2000;
+
+            const signature = toolCallSignature(call.name, call.arguments, workerRoot);
+            const readUnchanged = readPath
+              ? await readFileCache.unchanged(readPath, readOffset, readLimit, workerRoot)
+              : false;
+            if (readPath && !readUnchanged) {
+              toolCallTracker.resetSignature(signature);
+            }
+            const callState = toolCallTracker.record(signature, call.name, call.id);
+            if (callState.repeated) {
+              const readOnly = this.registry.get(call.name)?.readOnly === true;
+              input.onTranscript(`[tool] ${call.name} error (${Date.now() - startedAt}ms)`);
+              return toolResultMessage(
+                call,
+                readOnly
+                  ? `The same ${call.name} call was already made ${callState.count} times in this worker. Use the earlier result${callState.previousCallId ? ` from ${callState.previousCallId}` : ""}, or change the request.`
+                  : `The same mutating ${call.name} call was already made ${callState.count} times in this worker. Change the approach before repeating it.`,
+                true,
+              );
+            }
+            if (readUnchanged) {
+              input.onTranscript(`[tool] ${call.name} ok (${Date.now() - startedAt}ms) (cached)`);
+              return toolResultMessage(
+                call,
+                "File unchanged since the last read in this worker; use the previous content or request a different range.",
+                false,
+              );
+            }
+
+            if (attemptState) attemptState.toolsRan = true;
+            const mutates = this.registry.get(call.name)?.readOnly === false;
+            const result = await runWithTurnContext(
+              { ...currentTurnContext(), mode: effectiveMode, toolCallId: call.id },
+              () => this.registry.run(call, effectiveMode, input.signal, specialistRules),
+            );
+            const durationMs = Date.now() - startedAt;
+            input.onTranscript(`[tool] ${call.name} ${result.is_error ? "error" : "ok"} (${durationMs}ms)`);
+            const outcome = toolResultMessage(call, result, result.is_error);
+            if (readPath && !result.is_error) {
+              await readFileCache.remember(readPath, readOffset, readLimit, workerRoot);
+              await this.skills.refreshPath(readPath, workerRoot);
+            }
+            if (mutates) readFileCache.reset();
+            await recordSkillEvidence(outcome, call, this.skills.listDocuments(), workerRoot, workerInvoked);
+            if (input.signal.aborted) throw new Error("worker aborted");
+            return outcome;
+          } catch (error) {
+            if (input.signal.aborted) throw error;
+            const text = error instanceof Error ? error.message : String(error);
+            input.onTranscript(`[tool] ${call.name} error (${Date.now() - startedAt}ms): ${text}`);
+            return toolResultMessage(call, `Tool execution error: ${text}`, true);
+          } finally {
+            activeTools.delete(call.id);
+            reportActiveTools();
+          }
+        };
+
+        for (const batch of this.toolBatches(
+          toolUses,
+          capabilities,
+          providerName,
+          resolvedModel,
+          accumulator.parseErrorIds(),
+          workerRoot,
+        )) {
+          const labels = batch.calls.map((block) => {
+            const display = toolDisplay(block.name, block.input);
+            const label = display.detail ? `${display.label} · ${display.detail}` : display.label;
+            activeTools.set(block.id, label);
+            return label;
+          });
           reportActiveTools();
-          if (attemptState) attemptState.toolsRan = true;
-          const result = await runWithTurnContext(
-            { ...currentTurnContext(), mode: effectiveMode, toolCallId: call.id },
-            () => this.registry.run(call, effectiveMode, input.signal, specialistRules),
+          const outcomes: Message[] = new Array(batch.calls.length);
+          await runWithConcurrency(
+            batch.calls,
+            batch.mode === "parallel" ? this.config?.tools?.max_concurrent ?? 8 : 1,
+            async (block, index) => {
+              outcomes[index] = await runWorkerTool(block, labels[index]!);
+            },
           );
-          activeTools.delete(call.id);
-          reportActiveTools();
-          outcomes[index] = toolResultMessage(call, result, result.is_error);
-          if (call.name === "read_file" && typeof call.arguments.filePath === "string") await this.skills.refreshPath(call.arguments.filePath, turnContext?.workspaceRoot ?? this.root);
-          await recordSkillEvidence(outcomes[index]!, call, this.skills.listDocuments(), turnContext?.workspaceRoot ?? this.root, workerInvoked);
-          if (input.signal.aborted) throw new Error("worker aborted");
-        });
-        messages.push(...outcomes);
-        refreshWorkerSkills();
+          messages.push(...outcomes);
+          refreshWorkerSkills();
+          input.onMessagesSnapshot?.([...messages]);
+        }
       }
+      throw new SubagentTurnLimitError(workerStepLimit);
+    } finally {
+      input.onMessagesSnapshot?.([...messages]);
     }
-    throw new SubagentTurnLimitError(workerStepLimit);
   }
 
   /**
@@ -3418,30 +4047,60 @@ export class AgentOrchestrator implements IAgentRunner {
     output: string,
     usage: Usage,
     route?: SubagentRouteInfo,
+    messages?: Message[],
   ): Promise<SubagentTaskResult> {
-    if (!input.worktreePath) return { output, usage, route };
+    if (!input.worktreePath) return { output, usage, route, messages };
     const branch = await runGit(input.worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"], {
       allowFailure: true,
     });
     const status = await runGit(input.worktreePath, ["status", "--porcelain"], {
       allowFailure: true,
     });
-    const filesChanged = status.stdout
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line.length > 3)
-      .map((line) => line.slice(3).trim());
+    const untracked = await runGit(
+      input.worktreePath,
+      ["ls-files", "--others", "--exclude-standard"],
+      { allowFailure: true },
+    );
+    const untrackedFiles = untracked.exitCode === 0
+      ? untracked.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+      : [];
+    const changedSet = new Set<string>();
+    for (const rawLine of status.stdout.split(/\r?\n/)) {
+      const line = rawLine.trimEnd();
+      if (line.length <= 3) continue;
+      const entry = line.slice(3).trim();
+      const arrow = entry.indexOf(" -> ");
+      const rel = arrow >= 0 ? entry.slice(arrow + 4).trim() : entry;
+      if (rel) changedSet.add(rel);
+    }
+    for (const rel of untrackedFiles) changedSet.add(rel);
+    const filesChanged = [...changedSet];
+
     const staged = await runGit(input.worktreePath, ["diff", "--cached", "--", "."], {
       allowFailure: true,
     });
     const unstaged = await runGit(input.worktreePath, ["diff", "--", "."], {
       allowFailure: true,
     });
-    const diff = `${staged.stdout}${unstaged.stdout}`.trim();
+    const diffParts: string[] = [];
+    const trackedDiff = `${staged.stdout}${unstaged.stdout}`.trim();
+    if (trackedDiff.length > 0) diffParts.push(trackedDiff);
+
+    let totalChars = trackedDiff.length;
+    for (const rel of untrackedFiles) {
+      if (totalChars >= 20_000) break;
+      const patch = await formatNewFilePatch(input.worktreePath, rel);
+      if (!patch) continue;
+      diffParts.push(patch);
+      totalChars += patch.length + 2;
+    }
+
+    const diff = diffParts.join("\n\n").trim();
     return {
       output,
       usage,
       route,
+      messages,
       filesChanged,
       branch: branch.exitCode === 0 ? branch.stdout.trim() || undefined : undefined,
       diff: diff.length > 0 ? diff.slice(0, 20_000) : undefined,
@@ -3560,6 +4219,8 @@ class TurnAccumulator {
   private thinkingSignature: string | undefined;
   private readonly drafts = new Map<string, { id: string; name: string; argumentsText: string }>();
   private readonly ready = new Map<string, ToolCallReadyEvent>();
+  private readonly parseErrors = new Map<string, { id?: string; name?: string; message: string }>();
+  private readonly unlinkedParseErrors: Array<{ name?: string; message: string }> = [];
 
   addText(text: string): void {
     this.text += text;
@@ -3586,6 +4247,55 @@ class TurnAccumulator {
     this.drafts.set(event.id, { id: event.id, name: event.name, argumentsText: JSON.stringify(event.arguments) });
   }
 
+  addToolParseError(event: Pick<ErrorEvent, "message" | "tool_call_id" | "tool_name">): void {
+    if (event.tool_call_id) {
+      this.parseErrors.set(event.tool_call_id, {
+        id: event.tool_call_id,
+        name: event.tool_name,
+        message: event.message,
+      });
+      if (!this.drafts.has(event.tool_call_id)) {
+        this.drafts.set(event.tool_call_id, {
+          id: event.tool_call_id,
+          name: event.tool_name ?? "unknown_tool",
+          argumentsText: "",
+        });
+      }
+      return;
+    }
+    const candidate = [...this.drafts.values()].find(
+      (draft) =>
+        !this.ready.has(draft.id) &&
+        !this.parseErrors.has(draft.id) &&
+        (!event.tool_name || draft.name === event.tool_name),
+    );
+    if (candidate) {
+      this.parseErrors.set(candidate.id, {
+        id: candidate.id,
+        name: candidate.name || event.tool_name,
+        message: event.message,
+      });
+      return;
+    }
+    this.unlinkedParseErrors.push({ name: event.tool_name, message: event.message });
+  }
+
+  hasReadyToolCalls(): boolean {
+    return this.ready.size > 0;
+  }
+
+  canIsolateParseErrors(): boolean {
+    return this.ready.size > 0 && this.unlinkedParseErrors.length === 0;
+  }
+
+  parseErrorFor(id: string): { id?: string; name?: string; message: string } | undefined {
+    return this.parseErrors.get(id);
+  }
+
+  parseErrorIds(): ReadonlySet<string> {
+    return new Set(this.parseErrors.keys());
+  }
+
   textOutput(): string {
     const text = stripThinkTags(this.text);
     if (text.trim().length > 0) return text;
@@ -3605,7 +4315,12 @@ class TurnAccumulator {
     this.text = "";
   }
 
-  discardToolCalls(): void { this.drafts.clear(); this.ready.clear(); }
+  discardToolCalls(): void {
+    this.drafts.clear();
+    this.ready.clear();
+    this.parseErrors.clear();
+    this.unlinkedParseErrors.length = 0;
+  }
 
   reasoningOutput(): string {
     return cleanReasoningAnswer(stripThinkTags(this.thinking));
@@ -3627,10 +4342,13 @@ class TurnAccumulator {
     }
     for (const draft of this.drafts.values()) {
       const ready = this.ready.get(draft.id);
+      const parseError = this.parseErrors.get(draft.id);
       const argumentsObject = ready
         ? ready.arguments
-        : parseArguments(draft.argumentsText);
-      content.push({ type: "tool_use", id: draft.id, name: ready?.name ?? draft.name, input: argumentsObject });
+        : parseError
+          ? {}
+          : parseArguments(draft.argumentsText);
+      content.push({ type: "tool_use", id: draft.id, name: ready?.name ?? parseError?.name ?? draft.name, input: argumentsObject });
     }
     return makeMessage(id, "assistant", content);
   }
@@ -3902,4 +4620,37 @@ function accumulateUsage(totals: Usage, usage: Usage): void {
 
 function usageEvent(usage: Usage, turnTotal = false): StreamEvent {
   return { type: "usage", ...usage, ...(turnTotal ? { turn_total: true } : {}) };
+}
+
+const MAX_UNTRACKED_PATCH_BYTES = 100_000;
+
+async function formatNewFilePatch(worktreePath: string, relPath: string): Promise<string> {
+  try {
+    const file = Bun.file(join(worktreePath, relPath));
+    if (file.size > MAX_UNTRACKED_PATCH_BYTES) {
+      return `diff --git a/${relPath} b/${relPath}\nnew file (${file.size} bytes; diff omitted)`;
+    }
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (bytes.includes(0)) {
+      return `diff --git a/${relPath} b/${relPath}\nBinary file /dev/null and b/${relPath} differ`;
+    }
+    const text = new TextDecoder("utf-8").decode(bytes);
+    const patch = structuredPatch("/dev/null", `b/${relPath}`, "", text);
+    if (patch.hunks.length === 0) {
+      return `diff --git a/${relPath} b/${relPath}\nnew empty file`;
+    }
+    const lines = [
+      `diff --git a/${relPath} b/${relPath}`,
+      "new file mode 100644",
+      "--- /dev/null",
+      `+++ b/${relPath}`,
+    ];
+    for (const hunk of patch.hunks) {
+      lines.push(`@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`);
+      lines.push(...hunk.lines);
+    }
+    return lines.join("\n");
+  } catch {
+    return "";
+  }
 }

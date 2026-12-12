@@ -513,7 +513,6 @@ export class SkillRegistry {
     }
     const resource = this.resourceSkills.get(normalizeSkillName(id));
     if (resource) {
-      if (context?.mode === "plan") throw new Error("MCP resource skills are unavailable in PLAN mode.");
       if (!this.toolRegistry) throw new Error("MCP resource access is unavailable in this skill host.");
       const decision = await this.toolRegistry.authorize("mcp_resources", { server: resource.source.server, action: "read", uri: resource.source.uri }, signal);
       if (!decision.allowed) throw new Error(decision.reason ?? "MCP resource access denied.");
@@ -560,6 +559,7 @@ export class SkillRegistry {
           .describe("The ID of an available skill or a skill explicitly referenced by the user."),
       }),
       readOnly: true,
+      concurrency: "shared",
       execute: (args, context) => this.loadContent((args as { id: string }).id, false, context?.signal),
     };
   }

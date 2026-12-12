@@ -109,18 +109,21 @@ export class McpAuthManager {
   private readonly listeners = new Set<() => void>();
   private readonly scope: string;
   private closed = false;
-  constructor(options: { configPath: string; native?: CredentialStore; session?: CredentialStore; timeoutMs?: number; fetch?: typeof fetch }) {
+  constructor(options: { configPath: string; configPathFor?: (config: McpServerConfig) => string | undefined; native?: CredentialStore; session?: CredentialStore; timeoutMs?: number; fetch?: typeof fetch }) {
     this.native = options.native ?? new NativeCredentialStore(); this.session = options.session ?? new SessionCredentialStore();
     this.scope = resolve(options.configPath); this.options = options;
   }
-  private readonly options: { timeoutMs?: number; fetch?: typeof fetch };
+  private readonly options: { configPathFor?: (config: McpServerConfig) => string | undefined; timeoutMs?: number; fetch?: typeof fetch };
   subscribe(listener: () => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   private changed() { for (const listener of this.listeners) listener(); }
   private credentialsChanged(key: string) {
     if (this.states.get(key)?.state !== "authorizing") this.update(key, { state: this.providers.get(key)?.record.tokens ? "authenticated" : "login_required" });
     else this.changed();
   }
-  private key(server: string, config: McpServerConfig) { return createHash("sha256").update(JSON.stringify([this.scope, server, config.transport, config.url, config.oauth])).digest("hex"); }
+  private key(server: string, config: McpServerConfig) {
+    const scope = this.options.configPathFor?.(config) ?? this.scope;
+    return createHash("sha256").update(JSON.stringify([scope, server, config.transport, config.url, config.oauth])).digest("hex");
+  }
   status(server: string, config: McpServerConfig): McpAuthStatus {
     const key = this.key(server, config), value = this.states.get(key);
     const provider = this.providers.get(key);

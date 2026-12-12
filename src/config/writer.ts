@@ -12,7 +12,6 @@ import type {
   DelegationPolicy,
   LimitsConfig,
   ModelCapabilitiesPatch,
-  McpServerConfig,
   ProviderProfile,
   WorkerFallbackMode,
 } from "./loader";
@@ -111,10 +110,19 @@ export async function saveTheme(configPath: string, theme: ThemeSelection): Prom
   await writeDocument(configPath, document);
 }
 
-export async function saveMcpServer(configPath: string, name: string, config?: McpServerConfig): Promise<void> {
+export async function updateMcpServer(
+  configPath: string,
+  name: string,
+  update: (current: unknown) => Record<string, unknown> | undefined,
+): Promise<void> {
   const document = await readDocument(configPath);
-  if (config) document.setIn(["mcp", "servers", name], config);
-  else document.deleteIn(["mcp", "servers", name]);
+  if (document.errors.length > 0) throw new Error(`Invalid YAML in ${configPath}.`);
+  const path = ["mcp", "servers", name];
+  const raw = document.toJS() as { mcp?: { servers?: Record<string, unknown> } } | null;
+  const servers = raw?.mcp?.servers;
+  const config = update(servers && Object.hasOwn(servers, name) ? servers[name] : undefined);
+  if (config) document.setIn(path, config);
+  else document.deleteIn(path);
   await writeDocument(configPath, document);
 }
 
@@ -242,6 +250,28 @@ export async function saveWorkerFallback(
   const document = await readDocument(configPath);
   ensureMap(document, "orchestration");
   document.setIn(["orchestration", "worker_fallback"], value);
+  await writeDocument(configPath, document);
+}
+
+/** Updates `plugins.disabled` in config.yaml while keeping the list sorted and deduplicated. */
+export async function savePluginDisabled(
+  configPath: string,
+  name: string,
+  disabled: boolean,
+): Promise<void> {
+  const document = await readDocument(configPath);
+  ensureMap(document, "plugins");
+  const raw = document.getIn(["plugins", "disabled"], true);
+  const current = new Set<string>();
+  if (isSeq(raw)) {
+    const items = raw.toJSON() as unknown[];
+    for (const item of items) {
+      if (typeof item === "string" && item.trim().length > 0) current.add(item.trim());
+    }
+  }
+  if (disabled) current.add(name);
+  else current.delete(name);
+  document.setIn(["plugins", "disabled"], [...current].sort());
   await writeDocument(configPath, document);
 }
 

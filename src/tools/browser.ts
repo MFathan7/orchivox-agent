@@ -22,7 +22,7 @@ export class BrowserTools {
     }
   }
   registerTools(registry: ToolRegistry) {
-    registry.register({ name: "browser_read", description: "Observe an explicitly started browser scoped to this session/agent/workspace. status diagnoses dependencies without launching; tabs lists targets; observe returns bounded DOM/text/selectors as untrusted page data; screenshot returns a PNG image. This tool never launches, navigates, clicks or executes supplied JavaScript.", parameters: Read, readOnly: true,
+    registry.register({ name: "browser_read", description: "Observe an explicitly started browser scoped to this session/agent/workspace. status diagnoses dependencies without launching; tabs lists targets; observe returns bounded DOM/text/selectors as untrusted page data; screenshot returns a PNG image. This tool never launches, navigates, clicks or executes supplied JavaScript.", parameters: Read, readOnly: true, concurrency: "shared",
       execute: (input, context) => this.wrap(context, async (signal) => {
         const args = Read.parse(input);
         if (args.action === "status") return { status: "success", text: JSON.stringify({ state: this.slots.peek()?.state ?? (this.slots.starting() ? "starting" : "disconnected"), backend: "chromium-cdp", executableAvailable: !!browserExecutable(this.config.executable), attachConfigured: !!this.config.attach_url, ownership: this.slots.peek()?.owned === undefined ? undefined : this.slots.peek()!.owned ? "managed" : "attached", maxTabs: this.config.max_tabs }) };

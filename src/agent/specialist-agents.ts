@@ -23,7 +23,7 @@ export interface SpecialistAgentProfile {
   preloadSkills?: string[];
   permissions?: PermissionConfigRule[];
   systemPrompt: string;
-  source: "builtin" | "custom";
+  source: "builtin" | "custom" | "plugin";
 }
 
 export interface SpecialistMention {
@@ -215,10 +215,29 @@ export class SpecialistAgentRegistry {
   private readonly repoRoot: string;
   private readonly agentsDir: string;
   private cachedAgents = new Map<string, SpecialistAgentProfile>();
+  private readonly pluginAgents = new Map<string, { owner: string; profile: SpecialistAgentProfile }>();
 
   constructor(options?: { repoRoot?: string }) {
     this.repoRoot = options?.repoRoot ?? globalThis.process.cwd();
     this.agentsDir = resolve(this.repoRoot, ".agent", "agents");
+  }
+
+  registerPluginAgent(owner: string, agent: Omit<SpecialistAgentProfile, "source">): void {
+    const normalized = agent.name.trim().toLowerCase();
+    const profile: SpecialistAgentProfile = { ...agent, name: normalized, source: "plugin" };
+    this.pluginAgents.set(normalized, { owner, profile });
+    this.cachedAgents.set(normalized, profile);
+  }
+
+  unregisterPluginAgents(owner: string): void {
+    for (const [name, entry] of this.pluginAgents) {
+      if (entry.owner === owner) {
+        this.pluginAgents.delete(name);
+        if (this.cachedAgents.get(name)?.source === "plugin") {
+          this.cachedAgents.delete(name);
+        }
+      }
+    }
   }
 
   async ensureDefaults(): Promise<void> {
@@ -297,6 +316,10 @@ export class SpecialistAgentRegistry {
       // Return builtin profiles if directory read fails.
     }
 
+    for (const [name, entry] of this.pluginAgents) {
+      map.set(name, entry.profile);
+    }
+
     this.cachedAgents = map;
     return map;
   }
@@ -307,8 +330,15 @@ export class SpecialistAgentRegistry {
   }
 
   listLoadedAgents(): SpecialistAgentProfile[] {
-    return this.cachedAgents.size > 0 ? [...this.cachedAgents.values()]
-      : Object.values(BUILTIN_SPECIALISTS).map((profile) => ({ ...profile, source: "builtin" }));
+    if (this.cachedAgents.size > 0) return [...this.cachedAgents.values()];
+    const merged = new Map<string, SpecialistAgentProfile>();
+    for (const [name, profile] of Object.entries(BUILTIN_SPECIALISTS)) {
+      merged.set(name, { ...profile, source: "builtin" });
+    }
+    for (const [name, entry] of this.pluginAgents) {
+      merged.set(name, entry.profile);
+    }
+    return [...merged.values()];
   }
 
   async getAgent(name: string): Promise<SpecialistAgentProfile | undefined> {

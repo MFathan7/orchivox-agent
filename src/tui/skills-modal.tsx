@@ -4,6 +4,7 @@ import { Box, Text, useInput, useStdin } from "ink";
 import { skillId, type SkillDiagnostic, type SkillDocument } from "../agent/skills";
 import { skillInvocationLabel } from "../agent/skill-metadata";
 import type { SkillDependencyReport } from "../agent/skill-dependencies";
+import { subscribeRawInput } from "./key-normalize";
 import { isMouseSequence, parseMouseWheel } from "./mouse";
 import { fitDisplayText, singleLine, wrapPreservingWhitespace } from "./text-wrap";
 import { useActiveTheme, type Theme } from "./theme";
@@ -72,15 +73,17 @@ export function SkillsModal(props: SkillsModalProps): React.ReactElement {
     if (detail) setOffset((value) => Math.max(0, Math.min(maxOffset, Math.min(value, maxOffset) + delta)));
     else setSelected((value) => Math.max(0, Math.min(count - 1, Math.min(value, count - 1) + delta)));
   }, [detail, maxOffset, count]);
-  const { stdin } = useStdin();
+  const { stdin, internal_eventEmitter } = useStdin();
   React.useEffect(() => {
-    const listener = (data: Buffer | string) => {
-      const delta = parseMouseWheel(String(data));
-      if (delta) move(-delta * 3);
-    };
-    stdin.on("data", listener);
-    return () => { stdin.off("data", listener); };
-  }, [stdin, move]);
+    return subscribeRawInput(
+      internal_eventEmitter as Parameters<typeof subscribeRawInput>[0],
+      stdin as Parameters<typeof subscribeRawInput>[1],
+      (data) => {
+        const delta = parseMouseWheel(data);
+        if (delta) move(-delta * 3);
+      },
+    );
+  }, [internal_eventEmitter, stdin, move]);
   useInput((input, key) => {
     if (isMouseSequence(input)) return;
     if (key.escape) {

@@ -1,6 +1,7 @@
 import React from "react";
 import { Box, Text, useInput, useStdin } from "ink";
 import type { McpAuthStatus } from "../mcp/auth";
+import { subscribeRawInput } from "./key-normalize";
 import { isMouseSequence, parseMouseWheel } from "./mouse";
 import { fitDisplayText, wrapPreservingWhitespace } from "./text-wrap";
 import type { Theme } from "./theme";
@@ -36,11 +37,14 @@ export function McpAuthPanel(props: McpAuthProps): React.ReactElement {
         ].join("\n");
   const lines = wrapPreservingWhitespace(message ? `${message}\n\n${content}` : content, width);
   const move = React.useCallback((delta: number) => setOffset((value) => Math.max(0, Math.min(Math.max(0, lines.length - count), value + delta))), [lines.length, count]);
-  const { stdin } = useStdin();
+  const { stdin, internal_eventEmitter } = useStdin();
   React.useEffect(() => {
-    const listener = (data: Buffer | string) => { const delta = parseMouseWheel(String(data)); if (delta) move(-delta * 3); };
-    stdin.on("data", listener); return () => { stdin.off("data", listener); };
-  }, [stdin, move]);
+    return subscribeRawInput(
+      internal_eventEmitter as Parameters<typeof subscribeRawInput>[0],
+      stdin as Parameters<typeof subscribeRawInput>[1],
+      (data) => { const delta = parseMouseWheel(data); if (delta) move(-delta * 3); },
+    );
+  }, [internal_eventEmitter, stdin, move]);
   React.useEffect(() => { setOffset(0); }, [status.authorizationUrl]);
   const apply = async (action: McpAuthAction) => {
     if (pending) return;

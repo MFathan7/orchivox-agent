@@ -32,6 +32,7 @@ import type { ProviderReferences, ProviderRouter, ProviderSummary } from "../pro
 import { filterFuzzy } from "./autocomplete";
 import { truncateText } from "./format";
 import { REASONING_LEVELS, reasoningLevelsFor, type ReasoningEffortLevel } from "./command-palette";
+import { subscribeRawInput } from "./key-normalize";
 import { isMouseSequence } from "./mouse";
 import {
   clampCursor,
@@ -413,7 +414,7 @@ export function ModelConfigModal(props: ModelConfigModalProps) {
   const [capSource, setCapSource] = React.useState<string>("default");
   const didSelectTarget = React.useRef(false);
   const rawSequence = React.useRef("");
-  const { stdin } = useStdin();
+  const { stdin, internal_eventEmitter } = useStdin();
   const [, forceRender] = React.useReducer((value: number) => value + 1, 0);
 
   const providerSnapshot = router.listProviders();
@@ -719,14 +720,13 @@ export function ModelConfigModal(props: ModelConfigModalProps) {
   }, []);
 
   React.useEffect(() => {
-    const handleData = (data: Buffer | string): void => {
-      rawSequence.current = data.toString();
-    };
-    stdin.on("data", handleData);
-    return () => {
-      stdin.off("data", handleData);
-    };
-  }, [stdin]);
+    return subscribeRawInput(
+      internal_eventEmitter as Parameters<typeof subscribeRawInput>[0],
+      stdin as Parameters<typeof subscribeRawInput>[1],
+      (data) => { rawSequence.current = data; },
+      { prepend: true },
+    );
+  }, [internal_eventEmitter, stdin]);
 
   const openConnect = (
     preset: PlatformPreset = CUSTOM_PRESET,

@@ -30,7 +30,7 @@ export class DebugTools {
     }
   }
   registerTools(registry: ToolRegistry) {
-    registry.register({ name: "debug_read", description: "Inspect this agent/workspace's explicitly started DAP session. status lists configured adapter dependencies without connecting. threads/output inspect current adapter data; stack_trace/variables require a stopped event. No launch, attach, evaluation or execution. Results are bounded debuggee data.", parameters: Read, readOnly: true,
+    registry.register({ name: "debug_read", description: "Inspect this agent/workspace's explicitly started DAP session. status lists configured adapter dependencies without connecting. threads/output inspect current adapter data; stack_trace/variables require a stopped event. No launch, attach, evaluation or execution. Results are bounded debuggee data.", parameters: Read, readOnly: true, concurrency: "shared",
       execute: (input, context) => this.wrap(context, async (signal) => {
         const args = Read.parse(input);
         if (args.action === "status") return { status: "success", text: JSON.stringify({ state: this.slots.peek()?.state ?? (this.slots.starting() ? "connecting" : "disconnected"), ownership: this.slots.peek()?.kind, adapters: this.adapters(), capabilities: this.slots.peek()?.capabilities ?? {} }) };

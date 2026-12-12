@@ -83,7 +83,12 @@ export const BUILD_TOOL_NAMES: ReadonlySet<string> = new Set([
   "coordinate",
 ]);
 
-export function filterToolsForMode<T extends { name: string }>(
+export interface ModeFilterTool {
+  name: string;
+  metadata?: Record<string, unknown>;
+}
+
+export function filterToolsForMode<T extends ModeFilterTool>(
   tools: readonly T[],
   mode: AgentMode,
 ): T[] {
@@ -92,7 +97,14 @@ export function filterToolsForMode<T extends { name: string }>(
     return tools.filter((tool) => !PLAN_ONLY_TOOL_NAMES.has(tool.name));
   }
   const allowed = policy === "read-only" ? PLAN_TOOL_NAMES : BUILD_TOOL_NAMES;
-  return tools.filter((tool) => allowed.has(tool.name));
+  return tools.filter((tool) => {
+    if (allowed.has(tool.name)) return true;
+    if (policy === "read-only") {
+      if (tool.name === "mcp_resources" || tool.name === "mcp_prompts") return true;
+      if (tool.name.startsWith("mcp__") && tool.metadata?.allowInPlan !== false) return true;
+    }
+    return false;
+  });
 }
 
 /** Tools that only make sense in plan mode, even when ultrawork sees every tool. */

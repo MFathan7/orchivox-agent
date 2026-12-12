@@ -3,6 +3,7 @@ import { Box, Text, useInput, useStdin } from "ink";
 import { UriTemplate } from "@modelcontextprotocol/sdk/shared/uriTemplate.js";
 import type { McpCatalogItem, McpCatalogQuery, McpCatalogView } from "../mcp/catalog";
 import { PromptComposer } from "./composer";
+import { subscribeRawInput } from "./key-normalize";
 import { isMouseSequence, parseMouseWheel } from "./mouse";
 import { fitDisplayText, wrapPreservingWhitespace } from "./text-wrap";
 import type { Theme } from "./theme";
@@ -56,11 +57,14 @@ export function McpBrowser(props: McpBrowserProps): React.ReactElement {
     if (preview !== undefined) setOffset((value) => Math.max(0, Math.min(Math.max(0, lines.length - count), value + delta)));
     else setSelected((value) => Math.max(0, Math.min(items.length - 1, value + delta)));
   }, [preview, lines.length, count, items.length]);
-  const { stdin } = useStdin();
+  const { stdin, internal_eventEmitter } = useStdin();
   React.useEffect(() => {
-    const listener = (data: Buffer | string) => { const delta = parseMouseWheel(String(data)); if (delta && !form && !loading) move(-delta * 3); };
-    stdin.on("data", listener); return () => { stdin.off("data", listener); };
-  }, [stdin, move, form, loading]);
+    return subscribeRawInput(
+      internal_eventEmitter as Parameters<typeof subscribeRawInput>[0],
+      stdin as Parameters<typeof subscribeRawInput>[1],
+      (data) => { const delta = parseMouseWheel(data); if (delta && !form && !loading) move(-delta * 3); },
+    );
+  }, [internal_eventEmitter, stdin, move, form, loading]);
   useInput((input, key) => {
     if (isMouseSequence(input)) return;
     if (key.escape) {

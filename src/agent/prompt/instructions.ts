@@ -73,13 +73,30 @@ export function skillsPart(options: SystemPromptOptions): PromptPart | undefined
   };
 }
 
+export function pluginInstructionParts(options: SystemPromptOptions): PromptPart[] {
+  return (options.pluginInstructions ?? [])
+    .filter((entry) => entry.text.trim().length > 0)
+    .map((entry) => ({
+      kind: "instructions" as const,
+      key: `plugin:${entry.key}`,
+      text: entry.text.trim(),
+      stable: true,
+    }));
+}
+
 export interface InstructionBlock {
   key: string;
   text: string;
 }
 
 export function instructionBlocks(options: SystemPromptOptions): InstructionBlock[] {
-  return [environmentPart(options), projectPart(options), rulesPart(options), skillsPart(options)]
+  return [
+    environmentPart(options),
+    projectPart(options),
+    rulesPart(options),
+    skillsPart(options),
+    ...pluginInstructionParts(options),
+  ]
     .filter((part): part is PromptPart => Boolean(part && part.text.trim().length > 0))
     .map((part) => ({ key: part.key, text: part.text.trim() }));
 }

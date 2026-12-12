@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -366,10 +367,10 @@ function readCatalogCache(cachePath: string): ModelCatalog | undefined {
   }
 }
 
-function writeCatalogCache(cachePath: string, catalog: ModelCatalog): void {
+async function writeCatalogCache(cachePath: string, catalog: ModelCatalog): Promise<void> {
   try {
-    mkdirSync(dirname(cachePath), { recursive: true });
-    writeFileSync(cachePath, JSON.stringify(catalog));
+    await mkdir(dirname(cachePath), { recursive: true });
+    await writeFile(cachePath, JSON.stringify(catalog), "utf8");
   } catch {
     // A cache write failure must never interrupt the agent.
   }
@@ -401,7 +402,7 @@ export async function loadModelCatalog(options: LoadModelCatalogOptions = {}): P
 
     if (response.status === 304 && cached) {
       const refreshed = { ...cached, fetchedAt: Date.now() };
-      writeCatalogCache(cachePath, refreshed);
+      await writeCatalogCache(cachePath, refreshed);
       return refreshed;
     }
 
@@ -409,7 +410,7 @@ export async function loadModelCatalog(options: LoadModelCatalogOptions = {}): P
 
     const catalog = parseCatalog(await response.json());
     catalog.etag = response.headers.get("etag") ?? undefined;
-    writeCatalogCache(cachePath, catalog);
+    await writeCatalogCache(cachePath, catalog);
     return catalog;
   } catch {
     return cached ?? emptyCatalog();

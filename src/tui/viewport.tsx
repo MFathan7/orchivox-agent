@@ -4,6 +4,7 @@ import { Box, Text, useInput, useStdin, useStdout } from "ink";
 import type { UiLayout } from "../types/ui-layout";
 import type { ChatEntryView, WriteTarget } from "./app";
 import { isMouseSequence, parseMouseClick, parseMousePointerEvents } from "./mouse";
+import { subscribeRawInput } from "./key-normalize";
 import { groupToolCalls } from "./tool-groups";
 import { OrchivoxLogo, WelcomeBanner } from "./logo";
 import { enterTerminal, leaveTerminal } from "./terminal-protocol";
@@ -429,7 +430,7 @@ export function ScrollableChatViewport({
         .map((entry) => entry.id),
     );
   });
-  const { stdin } = useStdin();
+  const { stdin, internal_eventEmitter } = useStdin();
 
   useInput(
     (input, key) => {
@@ -532,8 +533,7 @@ export function ScrollableChatViewport({
         return next;
       });
     };
-    const onData = (data: Buffer): void => {
-      const input = data.toString();
+    const onData = (input: string): void => {
       let pointerHandled = false;
       for (const pointer of parseMousePointerEvents(input)) {
         if (pointer.type === "release") {
@@ -569,7 +569,7 @@ export function ScrollableChatViewport({
           selectionDrag.current = undefined;
           setSelection(undefined);
           if (!bar || pointer.x !== leftOffset + width || row < 0 || row >= height) {
-            if (platform !== "win32" && pointer.x > leftOffset && pointer.x <= leftOffset + contentWidth && row >= 0 && row < height) {
+            if (pointer.x > leftOffset && pointer.x <= leftOffset + contentWidth && row >= 0 && row < height) {
               const point: SelectionPoint = { row, column: pointer.x - leftOffset - 1 };
               const contentRow = row - (showIndicator ? 1 : 0) - leadingRows;
               selectionDrag.current = {
@@ -607,11 +607,12 @@ export function ScrollableChatViewport({
       if (contentRow < 0) return;
       toggleActivity(visibleRowsRef.current[contentRow]);
     };
-    stdin.on("data", onData);
-    return () => {
-      stdin.off("data", onData);
-    };
-  }, [active, stdin, topOffset, leftOffset, width, height, contentWidth, showIndicator, leadingRows, setOffsetFromBottom, platform]);
+    return subscribeRawInput(
+      internal_eventEmitter as Parameters<typeof subscribeRawInput>[0],
+      stdin as Parameters<typeof subscribeRawInput>[1],
+      onData,
+    );
+  }, [active, internal_eventEmitter, stdin, topOffset, leftOffset, width, height, contentWidth, showIndicator, leadingRows, setOffsetFromBottom]);
 
   React.useEffect(() => {
     selectionDrag.current = undefined;

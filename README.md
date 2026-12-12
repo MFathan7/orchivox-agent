@@ -80,6 +80,7 @@ not approve implementation.
 | `/mcp` | Open MCP setup: add/configure servers, inspect tools, enable/disable, reconnect, or remove. |
 | `/stats` | View context, token usage, and estimated cost; scroll with the wheel or arrow keys. |
 | `/turn-report` | Inspect the last turn's tools, timing, and delegation. |
+| Shift+Up / Shift+Down | Raise or lower thinking effort for the active mode using that model's supported levels. |
 | `/btw [question]` | Ask a side question or open its history. In the panel: `f` reply, `x` stop, Ctrl+X stop while editing, Escape close. Closing keeps the answer running; End follows new output. |
 | `/queue`, Ctrl+Q | Open the queue: `e` edit, `x` cancel, Enter save, Esc discard edit, Ctrl+X cancel while editing. Use `r` to resume restored queues. |
 | `/compact` | Summarize older conversation context. |
@@ -183,42 +184,66 @@ available. Portable `allowed-tools` does not restrict the tool catalog. Native
 `allowed_tools` supports exact names and `*` patterns such as `mcp__browser__*`;
 mode permissions and worker isolation still apply.
 
-Use `/mcp` to open its setup menu. Arrow keys or the wheel select a server;
-Enter shows tools, `a` adds, `c` configures, `e` toggles enabled, `r` reconnects,
+Use `/mcp add` to open guided setup or `/mcp` to manage saved servers. Arrow keys or the wheel select a server;
+Enter shows tools, `l` opens logs & diagnostics, `a` adds, `c` configures, `e` toggles enabled, `r` reconnects (`R` reloads all),
 and `x` asks before removing. Setup asks for name, transport, URL or executable,
-and arguments; Enter confirms before saving. Escape cancels.
+and arguments (CLI flags or a JSON array); Enter confirms before saving. Escape cancels.
+New servers default to **Global**. Press Tab on the confirmation screen to
+choose **Project** for a server that belongs to the current workspace. The
+server list shows where each entry is loaded from.
 
 Headers and environment settings remain in config and are preserved by the form.
-Enabled servers connect in the background during TUI startup, up to four at
+Enabled servers connect in the background after workspace trust, up to four at
 once. Progress updates stay in the existing tool activity. Cached lists are
 marked stale when disconnected and never enable tools. Connections retry at
 most twice; interrupted tool calls are never replayed automatically.
-Tune `mcp.lifecycle`: `connect_concurrency` (4), `connect_timeout_ms` (10000),
+Tune `mcp.lifecycle`: `connect_concurrency` (4), `connect_timeout_ms` (30000),
 `request_timeout_ms` (60000), `reconnect_attempts` (2), `reconnect_delay_ms` (500),
 `cache_ttl_ms` (300000), and `max_catalog_pages` (100). Reconnect manually with
 `/mcp reload <name>` after fixing an unavailable server.
 
-Slash commands still work: `/mcp tools <name>` lists connected tool names.
-Add an HTTP server with `/mcp add <name> <url>`, or supply JSON for stdio/SSE:
+Slash commands still work: `/mcp tools <name>` lists connected tool names,
+`/mcp logs <name>` inspects stderr and protocol logs, and `/mcp import <path>`
+imports servers from an external JSON/YAML config file.
+Add an HTTP server with `/mcp add <name> <url>`, or supply a stdio command or JSON:
 
 ```text
 /mcp add browser {"command":"my-browser-server","args":[]}
+/mcp add fs npx -y @modelcontextprotocol/server-filesystem .
+/mcp add --project docs https://docs.example.com/mcp
 ```
+
+Global servers are saved in `~/.orchivox/mcp.yaml` (or `~/.orchivox/mcp.json`) and loaded across projects.
+Project servers are saved in `.agent/mcp.yaml` (or `.agent/mcp.json`). Existing `mcp.servers` entries
+in either scope's `config.yaml` are still loaded and edited in place. Orchivox also
+auto-discovers existing MCP servers configured in `.mcp.json`, Claude Desktop/Code,
+OpenCode, Pi, OMP, Cursor, VS Code, and Gemini (disable with `mcp.auto_discover: false`).
+Project entries take precedence over global entries, and Orchivox settings take
+precedence over external files without modifying them. An explicit
+`--config` or `ORCHIVOX_CONFIG` uses only the selected file for MCP settings.
 
 Use the command of a server installed on your machine. `/mcp enable <name>`,
 `disable <name>`, `remove <name>`, and `reload [name]` manage saved connections.
 Connection changes wait for idle tasks; status is available during a turn.
-Reload reads the current config file. PLAN keeps MCP tools unavailable; BUILD
-and ULTRAWORK use their existing permission checks. MCP results retain text,
-structured data, and resource references. Supported images reach vision models;
-other models receive an explicit notice. Embedded binary files are saved as
-artifacts, and unsupported content is reported. CLI `orchivox mcp` separately
-exposes Orchivox tools as an MCP server.
+Reload reads the applicable global and project settings. Non-destructive MCP
+tools, resources, and prompts remain active in PLAN mode alongside BUILD and
+ULTRAWORK, and obey configured permission rules (including wildcards like
+`mcp__server__*`) and per-server `include_tools`/`exclude_tools`/`allow_in_plan`
+settings. MCP results retain text, structured data, and resource references.
+Supported images reach vision models; other models receive an explicit notice.
+Embedded binary files are saved as artifacts, and unsupported content is reported.
+CLI `orchivox mcp` separately exposes Orchivox tools as an MCP server.
+
+For a stdio server that needs a fixed working directory, set `cwd` in its JSON
+definition. Individual servers can override `connect_timeout_ms` and
+`request_timeout_ms`. HTTP servers automatically fall back to SSE when an
+endpoint rejects Streamable HTTP.
 
 For servers with resources or prompts, press `u` for resources, `t` for URI
 templates, or `p` for prompts in `/mcp`. Use `n`/`b` for pages and Enter to open
-one item. Template variables and prompt arguments use JSON. These remote
-operations are unavailable in PLAN. Slash equivalents appear in `/mcp help`.
+one item. Template variables and prompt arguments use JSON. Slash equivalents
+appear in `/mcp help`, and you can invoke an MCP prompt directly in chat with
+`/mcp:<server>:<prompt> [args]`.
 
 Select a text resource as a skill with `s` or `/mcp skill <server> <URI>`, then
 invoke the returned skill ID. Selection lasts until disconnect or process exit;
@@ -234,7 +259,8 @@ is used, and managed OAuth tokens stay out of project config.
 Disconnect keeps saved credentials. Logout removes local OAuth credentials from
 available stores; service-side grants and manual headers/env are managed
 separately. `/mcp login <server> native|session` opens the authentication menu.
-Memory-only login keeps previously saved OS credentials until logout.
+Global servers reuse their OS-stored sign-in across projects. Memory-only
+login keeps previously saved OS credentials until logout.
 
 ## Coding tools
 
@@ -349,7 +375,7 @@ Overflowing chat shows a scrollbar on the right. Scroll with the wheel, click or
 
 Completed replies keep their tool history visible, including calls before the first progress message. Press Ctrl+O to expand image inspection reports.
 
-On Linux/macOS, drag chat text and release to copy it. Clipboard helpers are tried first, with a terminal clipboard request as fallback. On Windows, use native terminal selection; Windows Terminal requires Shift+drag while app mouse input is active, then its Copy shortcut or right-click action.
+Drag over chat text with the left mouse button and release to copy it to the clipboard on Windows, macOS, and Linux. Orchivox tries the system clipboard first, then asks the terminal to copy. In Windows Terminal, Shift+drag still opens native text selection for manual copying.
 
 ## Update
 
@@ -388,4 +414,4 @@ If installed through the standalone installer, remove its Orchivox PATH entry fr
 
 ## Status
 
-Orchivox is at version `1.2.1`.
+Orchivox is at version `1.3.0`.

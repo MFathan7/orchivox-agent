@@ -4,12 +4,20 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 export type ConfigSource = "flag" | "env" | "project" | "global";
 
 export interface ResolvedConfigPaths {
+  cwd: string;
+  home: string;
+  appData: string;
+  configDir: string;
   configPath: string;
   secretsPath: string;
   configSource: ConfigSource;
   secretsSource: ConfigSource;
   configExists: boolean;
   fallbackSecretsPaths: string[];
+  globalConfigPath: string;
+  globalMcpPath: string;
+  projectMcpPath: string;
+  globalPluginsDir: string;
 }
 
 export interface ResolveConfigPathsOptions {
@@ -56,6 +64,14 @@ export async function resolveConfigPaths(
   const cwd = options.cwd ?? process.cwd();
   const home = options.home ?? homedir();
   const env = options.env ?? process.env;
+  const appData =
+    env.APPDATA?.trim() ||
+    (process.platform === "win32"
+      ? join(home, "AppData", "Roaming")
+      : process.platform === "darwin"
+        ? join(home, "Library", "Application Support")
+        : env.XDG_CONFIG_HOME?.trim() || join(home, ".config"));
+  const configDir = env.XDG_CONFIG_HOME?.trim() || join(home, ".config");
   const fileExists = options.fileExists ?? defaultFileExists;
 
   const projectConfig = join(cwd, ".agent", "config.yaml");
@@ -117,11 +133,19 @@ export async function resolveConfigPaths(
   }
 
   return {
+    cwd,
+    home,
+    appData,
+    configDir,
     configPath,
     secretsPath,
     configSource,
     secretsSource,
     configExists,
     fallbackSecretsPaths,
+    globalConfigPath: globalConfig,
+    globalMcpPath: join(home, ".orchivox", "mcp.yaml"),
+    projectMcpPath: join(cwd, ".agent", "mcp.yaml"),
+    globalPluginsDir: join(home, ".orchivox", "plugins"),
   };
 }

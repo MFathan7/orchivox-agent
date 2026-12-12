@@ -6,6 +6,7 @@ import { PromptComposer, type FileAttachmentRef } from "./composer";
 import { TranscriptRowIndex } from "./transcript-lines";
 import type { ChatEntryView } from "./app";
 import { formatElapsed, formatTokenCount, formatCost } from "./format";
+import { subscribeRawInput } from "./key-normalize";
 import { isMouseSequence, parseMouseWheel } from "./mouse";
 import { useActiveTheme, type Theme } from "./theme";
 import { wrapText } from "./text-wrap";
@@ -67,19 +68,20 @@ export function BtwPanel(props: BtwPanelProps): React.ReactElement {
   const maxOffset = Math.max(0, rows.length - bodyHeight);
   const current = Math.max(0, Math.min(offset ?? maxOffset, maxOffset));
   const scroll = React.useCallback((delta: number) => setOffset((value) => Math.max(0, Math.min(maxOffset, (value ?? maxOffset) + delta))), [maxOffset]);
-  const { stdin } = useStdin();
+  const { stdin, internal_eventEmitter } = useStdin();
   React.useEffect(() => {
-    const listener = (data: Buffer | string) => {
-      if (editing) return;
-      const raw = String(data);
-      const delta = parseMouseWheel(raw);
-      if (delta) scroll(-delta * 3);
-      else if (["\x1b[F", "\x1b[4~", "\x1b[8~", "\x1bOF"].includes(raw)) setOffset(undefined);
-    };
     if (props.active === false) return;
-    stdin.on("data", listener);
-    return () => { stdin.off("data", listener); };
-  }, [stdin, scroll, editing, props.active]);
+    return subscribeRawInput(
+      internal_eventEmitter as Parameters<typeof subscribeRawInput>[0],
+      stdin as Parameters<typeof subscribeRawInput>[1],
+      (raw) => {
+        if (editing) return;
+        const delta = parseMouseWheel(raw);
+        if (delta) scroll(-delta * 3);
+        else if (["\x1b[F", "\x1b[4~", "\x1b[8~", "\x1bOF"].includes(raw)) setOffset(undefined);
+      },
+    );
+  }, [internal_eventEmitter, stdin, scroll, editing, props.active]);
   React.useEffect(() => { setOffset(undefined); setEditing(false); }, [selected]);
   useInput((input, key) => {
     if (isMouseSequence(input)) return;

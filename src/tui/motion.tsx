@@ -50,15 +50,44 @@ export function contrastRatio(foreground: string, background: string): number {
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
 }
 
-export function shimmerColor(base: string, highlight: string, background: string, strength: number): string {
+export function blendColor(base: string, highlight: string, strength: number): string {
   const amount = Math.max(0, Math.min(1, strength));
   const channels = [1, 3, 5].map((offset) => {
     const a = parseInt(base.slice(offset, offset + 2), 16);
     const b = parseInt(highlight.slice(offset, offset + 2), 16);
     return Math.round(a + (b - a) * amount).toString(16).padStart(2, "0");
   });
-  const color = `#${channels.join("")}`;
+  return `#${channels.join("")}`;
+}
+
+export function shimmerColor(base: string, highlight: string, background: string, strength: number): string {
+  const color = blendColor(base, highlight, strength);
   return contrastRatio(color, background) >= 4.5 ? color : base;
+}
+
+export function useReasoningSweep(effort: string | undefined, route: string | undefined, active: boolean): number {
+  const clock = React.useContext(FrameClockContext);
+  const enabled = useMotion() && active;
+  const previous = React.useRef({ effort, route });
+  const [startedAt, setStartedAt] = React.useState<number>();
+  React.useEffect(() => {
+    const selected = previous.current.route === route && previous.current.effort !== effort;
+    previous.current = { effort, route };
+    setStartedAt(selected && effort && enabled ? performance.now() : undefined);
+  }, [effort, route, enabled]);
+
+  const snapshot = React.useCallback(() => enabled && effort && startedAt !== undefined
+    ? Math.max(0, Math.min(1, (clock.snapshot() - startedAt) / 1600))
+    : 1, [enabled, effort, startedAt, clock]);
+  const subscribe = React.useCallback((notify: () => void) => {
+    if (snapshot() === 1) return noSubscription();
+    const unsubscribe = clock.subscribe(() => {
+      if (snapshot() === 1) unsubscribe();
+      notify();
+    });
+    return unsubscribe;
+  }, [clock, snapshot]);
+  return React.useSyncExternalStore(subscribe, snapshot, snapshot);
 }
 
 export function ActivityText({ text, active = true }: { text: string; active?: boolean }) {

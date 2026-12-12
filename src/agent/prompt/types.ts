@@ -34,6 +34,7 @@ export interface SystemPromptOptions {
   worker?: boolean;
   projectSummary?: string;
   skillsIndex?: string;
+  pluginInstructions?: Array<{ key: string; text: string }>;
   extra?: string;
   /** Modes in which the optional coordinator is available. */
   autoDelegate?: AutoDelegateMode;

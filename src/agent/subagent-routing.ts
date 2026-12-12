@@ -19,8 +19,16 @@ export async function prepareSubagentRoute(
   if (Boolean(task.provider) !== Boolean(task.model)) {
     throw new SubagentReadinessError("incomplete_model_route", "Specify both provider and model for an explicit worker route.");
   }
-  const ref = task.provider && task.model ? { provider: task.provider, model: task.model }
+  let ref = task.provider && task.model ? { provider: task.provider, model: task.model }
     : role ? router.getRole(role) : router.getModeModel(mode);
+  let routeFallbackReason = task.routeFallbackReason;
+  if (!ref && !task.provider && !task.model && role) {
+    const fallback = router.getModeModel(mode) ?? router.getRole("main");
+    if (fallback) {
+      ref = fallback;
+      routeFallbackReason = `role "${role}" unconfigured; using active model ${fallback.provider}/${fallback.model}`;
+    }
+  }
   if (!ref) {
     const requested = role ?? "main";
     throw new SubagentReadinessError("model_role_unconfigured",
@@ -34,5 +42,6 @@ export async function prepareSubagentRoute(
       { agent: specialist?.name ?? task.agent, roleModel: role, ...ref, mode });
   }
   return { ...task, agent: specialist?.name ?? task.agent, mode, roleModel: role,
-    provider: ref.provider, model: ref.model, writeIsolation: mode === "plan" ? false : task.writeIsolation };
+    provider: ref.provider, model: ref.model, routeFallbackReason,
+    writeIsolation: mode === "plan" ? false : task.writeIsolation };
 }

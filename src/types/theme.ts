@@ -2,6 +2,9 @@
 export const THEME_NAMES = [
   "orbit-dark",
   "orbit-light",
+  "claude",
+  "codex",
+  "pi",
   "tokyonight",
   "catppuccin",
   "gruvbox",

@@ -23,6 +23,7 @@ import { ChoiceModal } from "./choice-modal";
 import { UpdatePanel, type UpdateView } from "./update-panel";
 import { ThemePicker } from "./theme-picker";
 import { McpMenu, type McpMenuProps } from "./mcp-menu";
+import { PluginsMenu, type PluginsMenuProps } from "./plugins-menu";
 import { CommandPaletteModal, REASONING_LEVELS, reasoningLevelsFor, type ReasoningEffortLevel } from "./command-palette";
 import { PromptComposer, type FileAttachmentRef } from "./composer";
 import { HelpOverlay } from "./help-overlay";
@@ -31,7 +32,7 @@ import { QueuePanel, type QueueView } from "./queue-panel";
 import type { PromptSubmitPayload } from "./composer";
 import type { BtwTurn } from "../agent/btw";
 import type { InputAction } from "./input-routing";
-import { installKeyNormalizer } from "./key-normalize";
+import { installKeyNormalizer, subscribeRawInput } from "./key-normalize";
 import { LAYOUT_PRESETS } from "./layout";
 import { ReportModal } from "./report-modal";
 import { ReplyChangesModal } from "./reply-changes";
@@ -201,9 +202,11 @@ export interface ChatEntryView {
 export interface OrchivoxAppProps {
   loadReplyChanges?: (id: string) => SavedReplyChanges | undefined;
   onUndoReplyChanges?: (id: string) => void;
-  mcpMenu?: Pick<McpMenuProps, "servers" | "changing" | "onBrowse" | "onSelectSkill" | "onAuthenticate" | "authServer">;
+  mcpMenu?: Pick<McpMenuProps, "servers" | "changing" | "onBrowse" | "onSelectSkill" | "onAuthenticate" | "authServer" | "addScopes" | "initialAddScope">;
   onMcpAction?: McpMenuProps["onAction"];
   onMcpClose?: () => void;
+  pluginsMenu?: Pick<PluginsMenuProps, "records" | "onToggle" | "onReload">;
+  onPluginsClose?: () => void;
   updateNotice?: string;
   updateView?: UpdateView;
   onUpdateDecision?: (approved: boolean) => void;
@@ -281,7 +284,7 @@ export interface OrchivoxAppProps {
   terminalAppearance?: TerminalAppearance;
   onThemeChange?: (theme: ThemeSelection) => void;
   reasoningEffort?: ReasoningEffortLevel;
-  onReasoningEffortChange?: (effort: ReasoningEffortLevel) => void;
+  onReasoningEffortChange?: (effort: ReasoningEffortLevel, source?: "shortcut") => void;
   onModeModelChange?: (mode: ConfigMode, provider: string, model: string) => void;
   onModeReasoningChange?: (mode: ConfigMode, reasoning: string) => void;
   onForkSession?: (forkedSession: SessionRecord) => void;
@@ -584,6 +587,7 @@ export function OrchivoxApp(props: OrchivoxAppProps) {
     ? props.router.reasoningOptionsForMode(mode)
     : REASONING_LEVELS.map((level) => level.id);
   const reasoningLevels = reasoningLevelsFor(reasoningOptions);
+  const reasoningEffort = props.reasoningEffort ?? "default";
   const modeModel = props.router?.getModeModel(mode);
   const modeCapabilities = props.router?.capabilitiesForMode(mode);
   const contextPercent = contextUsagePercent(contextTokens, modeCapabilities?.context_window);
@@ -667,6 +671,7 @@ export function OrchivoxApp(props: OrchivoxAppProps) {
     helpOpen ||
     reportOpen ||
     Boolean(props.mcpMenu) ||
+    Boolean(props.pluginsMenu) ||
     Boolean(props.btw) ||
     Boolean(props.queue) ||
     modelsOpen ||
@@ -745,10 +750,10 @@ export function OrchivoxApp(props: OrchivoxAppProps) {
   const headerProjectLimit =
     innerWidth >= 150 ? 24 : innerWidth >= 100 ? 20 : innerWidth >= 80 ? 16 : innerWidth >= 60 ? 14 : 10;
   const headerModelLimit = innerWidth >= 150 ? 28 : innerWidth >= 100 ? 22 : innerWidth >= 80 ? 16 : 12;
-  const headerReasoning =
-    props.reasoningEffort && props.reasoningEffort !== "default"
-      ? ` [${props.reasoningEffort}]`
-      : "";
+  const showReasoning = reasoningOptions.length > 1 || reasoningEffort !== "default";
+  const headerReasoning = showReasoning ? ` [${truncateText(reasoningEffort, 10)}]` : "";
+  const atHighestEffort = reasoningEffort === "max" ||
+    (reasoningEffort !== "default" && reasoningEffort !== "off" && reasoningEffort === reasoningOptions.at(-1));
   const statusText = escArmed ? "Press Esc again to stop the current turn" : statusMessage;
   const compacting = entries.some((entry) => entry.role === "compaction" && entry.compaction?.status === "running");
   const statusRows = statusText ? countWrappedLines(statusText, innerWidth) : 0;
@@ -786,16 +791,16 @@ export function OrchivoxApp(props: OrchivoxAppProps) {
     [internal_eventEmitter],
   );
   React.useEffect(() => {
-    const onData = (data: Buffer): void => {
-      const delta = parseMouseWheel(data.toString());
-      if (delta === 0 || hasModalOpen) return;
-      setChatOffsetFromBottom((previous) => Math.max(0, previous + delta * chatWheelStep));
-    };
-    stdin.on("data", onData);
-    return () => {
-      stdin.off("data", onData);
-    };
-  }, [hasModalOpen, chatWheelStep]);
+    return subscribeRawInput(
+      internal_eventEmitter as Parameters<typeof subscribeRawInput>[0],
+      stdin as Parameters<typeof subscribeRawInput>[1],
+      (data) => {
+        const delta = parseMouseWheel(data);
+        if (delta === 0 || hasModalOpen) return;
+        setChatOffsetFromBottom((previous) => Math.max(0, previous + delta * chatWheelStep));
+      },
+    );
+  }, [internal_eventEmitter, stdin, hasModalOpen, chatWheelStep]);
   const chatWidth = showSidebar ? Math.floor(innerWidth * 0.72) : innerWidth;
   const sidebarWidth = innerWidth - chatWidth;
   const divider = "─".repeat(innerWidth);
@@ -809,21 +814,22 @@ export function OrchivoxApp(props: OrchivoxAppProps) {
   const headerProject = truncateText(projectName, headerProjectLimit);
   const headerBranch = branch && branch !== "unknown" ? truncateText(branch, 16) : "";
   const headerModel = modeModel
-    ? `${truncateText(modeModel.model, headerModelLimit)}${headerReasoning}`
+    ? truncateText(modeModel.model, headerModelLimit)
     : "";
   const headerParts: Array<DisplaySegment & { node: React.ReactNode }> = [
     {
       key: "mode",
-      text: `[${modeInfo.label}]`,
+      text: `[${modeInfo.label}]${headerReasoning}`,
       dropOrder: 100,
       node: (
         <Text key="mode" bold color={modePalette.primary}>
           [{modeInfo.label}]
+          <Text color={theme.muted}>{headerReasoning}</Text>
         </Text>
       ),
     },
   ];
-  if (modeInfo.hint) {
+  if (!preset.minimalFooter && modeInfo.hint) {
     headerParts.push({
       key: "hint",
       text: ` ${modeInfo.hint}`,
@@ -836,14 +842,16 @@ export function OrchivoxApp(props: OrchivoxAppProps) {
       ),
     });
   }
-  headerParts.push({
-    key: "logo",
-    text: ` ${COMPACT_LOGO_TEXT}`,
-    dropOrder: 1,
-    node: (
-      <Text key="logo">{" "}<OrchivoxLogo variant="compact" theme={theme} /></Text>
-    ),
-  });
+  if (!preset.minimalFooter) {
+    headerParts.push({
+      key: "logo",
+      text: ` ${COMPACT_LOGO_TEXT}`,
+      dropOrder: 1,
+      node: (
+        <Text key="logo">{" "}<OrchivoxLogo variant="compact" theme={theme} /></Text>
+      ),
+    });
+  }
   headerParts.push({
     key: "project",
     text: ` ${headerProject}`,
@@ -1018,6 +1026,14 @@ export function OrchivoxApp(props: OrchivoxAppProps) {
         ) : props.mcpMenu ? (
           <McpMenu {...props.mcpMenu} width={innerWidth} height={viewportHeight} theme={theme}
             onAction={props.onMcpAction ?? (async () => { throw new Error("MCP controls are unavailable."); })} onClose={() => props.onMcpClose?.()} />
+        ) : props.pluginsMenu ? (
+          <PluginsMenu
+            {...props.pluginsMenu}
+            width={innerWidth}
+            height={viewportHeight}
+            theme={theme}
+            onClose={() => props.onPluginsClose?.()}
+          />
         ) : conversationPanelOpen ? null : modePickerOpen ? (
           <ChoiceModal
             title="Mode"
@@ -1322,6 +1338,10 @@ export function OrchivoxApp(props: OrchivoxAppProps) {
             theme={theme}
             width={chatWidth}
             appearance={preset.composer}
+            reasoningHighlight={{
+              route: JSON.stringify([mode, modeModel?.provider, modeModel?.model]),
+              effort: atHighestEffort ? reasoningEffort : undefined,
+            }}
             maxRows={Math.max(
               1,
               Math.min(
@@ -1336,6 +1356,16 @@ export function OrchivoxApp(props: OrchivoxAppProps) {
               const index = MODE_ORDER.indexOf(mode);
               setMode(MODE_ORDER[(index + 1) % MODE_ORDER.length]);
             }}
+            onReasoningStep={props.onReasoningEffortChange && ((direction) => {
+              if (reasoningOptions.length < 2) {
+                onStatusMessage?.("No reasoning levels for this model.");
+                return;
+              }
+              const current = props.router?.getModeReasoning(mode) ?? reasoningEffort;
+              const index = Math.max(0, reasoningOptions.indexOf(current));
+              const next = reasoningOptions[index + direction];
+              if (next !== undefined) props.onReasoningEffortChange?.(next, "shortcut");
+            })}
             onOpenHelp={() => setHelpOpen(true)}
             onOpenHub={() => setHubOpen(true)}
             onOpenPalette={() => setPaletteOpen(true)}

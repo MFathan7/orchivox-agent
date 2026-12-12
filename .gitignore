@@ -25,6 +25,7 @@ artifacts/
 /tests/*
 !/tests/file-mentions.test.ts
 !/tests/markdown-parser.test.ts
+!/tests/mcp-config.test.ts
 !/tests/prompt-layers.test.ts
 !/tests/reply-changes.test.ts
 !/tests/subagent-budgets.test.ts

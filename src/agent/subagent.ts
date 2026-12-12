@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 import type { AgentTool, ToolRegistry } from "../tools/registry";
-import type { JsonSchemaObject, SubagentResult, SubagentState, Usage } from "../types/schema";
+import type { JsonSchemaObject, Message, SubagentResult, SubagentState, Usage } from "../types/schema";
 import { SubagentResultSchema } from "../types/schema";
 import type { AgentMode } from "../types/schema";
 import type { WorktreeManager } from "../vcs/worktree";
@@ -16,6 +16,9 @@ export interface SubagentTaskInput {
   roleModel?: "main" | "fast" | "advisor";
   provider?: string;
   model?: string;
+  routeFallbackReason?: string;
+  initialMessages?: Message[];
+  onMessagesSnapshot?: (messages: Message[]) => void;
   outputJsonSchema?: JsonSchemaObject;
   writeIsolation: boolean;
   worktreePath?: string;
@@ -43,6 +46,7 @@ export interface SubagentTaskResult {
   filesChanged?: string[];
   branch?: string;
   route?: SubagentRouteInfo;
+  messages?: Message[];
 }
 
 export type SubagentExecutor = (input: SubagentTaskInput) => Promise<SubagentTaskResult>;
@@ -104,6 +108,7 @@ export interface SubagentWorkerState {
   phase?: string;
   lastProgressAt?: number;
   timeoutSeconds?: number;
+  history?: Message[];
 }
 
 export type SubagentBatchMode = "parallel" | "chain";
@@ -117,6 +122,8 @@ export interface SubagentSpawnTask {
   roleModel?: "main" | "fast" | "advisor";
   provider?: string;
   model?: string;
+  routeFallbackReason?: string;
+  initialMessages?: Message[];
   outputJsonSchema?: JsonSchemaObject;
   writeIsolation?: boolean;
   /** Skill allowlist for this task, narrowed by the specialist profile. */
@@ -681,23 +688,18 @@ export class SubagentManager {
   }
 
   /**
-   * Resolves `continueFrom` against a completed worker. A continuation runs in
-   * the current checkout by default; an isolated worker must be merged first if
-   * its file changes matter.
+   * Resolves `continueFrom` against a settled worker. Preserves the worker's
+   * message history when available (repairing any dangling tool calls), and
+   * falls back to the previous output summary otherwise.
    */
   private withContinuation(task: SubagentSpawnTask): SubagentSpawnTask {
     if (!task.continueFrom) return task;
     const previous = this.listOwnedWorkers().find((worker) => worker.id === task.continueFrom);
     if (!previous) throw new Error(`unknown subagent "${task.continueFrom}"`);
-    if (previous.status !== "completed") {
-      throw new Error(`subagent "${task.continueFrom}" is ${previous.status}, not completed`);
+    if (!isTerminalStatus(previous.status)) {
+      throw new Error(`subagent "${task.continueFrom}" is ${previous.status}, not finished`);
     }
-    const output = previous.result?.output ?? previous.transcript.slice(-40).join("\n");
-    const trimmed =
-      output.length > PREVIOUS_RESULT_LIMIT
-        ? `${output.slice(0, PREVIOUS_RESULT_LIMIT)}\n\n[... previous output truncated]`
-        : output;
-    return {
+    const base: SubagentSpawnTask = {
       ...task,
       description: task.description ?? previous.description,
       agent: task.agent ?? previous.agent,
@@ -705,6 +707,21 @@ export class SubagentManager {
       provider: task.provider ?? previous.provider,
       model: task.model ?? previous.model,
       writeIsolation: task.writeIsolation ?? false,
+    };
+    if (previous.history && previous.history.length > 0) {
+      return {
+        ...base,
+        initialMessages: sanitizeResumedHistory(previous.history),
+        task: task.task,
+      };
+    }
+    const output = previous.result?.output ?? previous.transcript.slice(-40).join("\n");
+    const trimmed =
+      output.length > PREVIOUS_RESULT_LIMIT
+        ? `${output.slice(0, PREVIOUS_RESULT_LIMIT)}\n\n[... previous output truncated]`
+        : output;
+    return {
+      ...base,
       task: `Previous subagent ${previous.id} output:\n${trimmed || "(no output)"}\n\nContinue with:\n${task.task}`,
     };
   }
@@ -749,7 +766,7 @@ export class SubagentManager {
 
   private async runWorker(
     worker: SubagentWorkerState,
-    input: { task: string; mode?: AgentMode; outputJsonSchema?: JsonSchemaObject; writeIsolation?: boolean; skills?: string[]; onComplete?: (worker: SubagentWorkerState) => void },
+    input: { task: string; mode?: AgentMode; outputJsonSchema?: JsonSchemaObject; writeIsolation?: boolean; skills?: string[]; routeFallbackReason?: string; initialMessages?: Message[]; onComplete?: (worker: SubagentWorkerState) => void },
     controller: AbortController,
   ): Promise<void> {
     const startedAt = Date.now();
@@ -788,6 +805,9 @@ export class SubagentManager {
         input = { ...input, ...prepared };
         Object.assign(worker, { agent: prepared.agent, roleModel: prepared.roleModel,
           provider: prepared.provider, model: prepared.model, mode: prepared.mode });
+        if (prepared.routeFallbackReason && prepared.provider && prepared.model) {
+          worker.route = { provider: prepared.provider, model: prepared.model, fallback: true };
+        }
       } catch (error) {
         if (this.finished.has(worker.id)) return;
         if (controller.signal.aborted) { await finishAborted(); return; }
@@ -804,7 +824,19 @@ export class SubagentManager {
       }
     }
     const planWorker = (input.mode ?? "build") === "plan";
-    const writeIsolation = planWorker ? false : input.writeIsolation ?? true;
+    const explicitIsolation = input.writeIsolation === true;
+    let writeIsolation = planWorker ? false : input.writeIsolation ?? true;
+
+    if (
+      writeIsolation &&
+      !explicitIsolation &&
+      typeof this.worktrees.isGitRepository === "function" &&
+      !(await this.worktrees.isGitRepository())
+    ) {
+      writeIsolation = false;
+      worker.transcript.push("[workspace] Git worktree unavailable (not a Git repo or no HEAD commit); running in shared workspace.");
+      worker.updatedAt = Date.now();
+    }
 
     if (writeIsolation) {
       worker.status = "preparing";
@@ -815,6 +847,14 @@ export class SubagentManager {
         if (this.finished.has(worker.id)) return;
         worker.status = "failed";
         worker.error = { code: "worktree_failed", message: error instanceof Error ? error.message : String(error) };
+        worker.result = SubagentResultSchema.parse({
+          id: worker.id,
+          state: "failed",
+          output: "",
+          error: worker.error,
+          started_at: startedAt,
+          finished_at: Date.now(),
+        });
         worker.updatedAt = Date.now();
         return;
       }
@@ -847,6 +887,11 @@ export class SubagentManager {
             roleModel: worker.roleModel,
             provider: worker.provider,
             model: worker.model,
+            routeFallbackReason: input.routeFallbackReason,
+            initialMessages: input.initialMessages,
+            onMessagesSnapshot: (messages) => {
+              if (!this.finished.has(worker.id)) worker.history = messages;
+            },
             outputJsonSchema: input.outputJsonSchema,
             writeIsolation,
             worktreePath: worker.worktreePath,
@@ -892,6 +937,7 @@ export class SubagentManager {
       }
 
       worker.route = result.route;
+      if (result.messages) worker.history = result.messages;
       worker.status = "finalizing";
       if (input.outputJsonSchema) {
         try {
@@ -969,7 +1015,7 @@ export class SubagentManager {
           "parallel waits for the batch; chain runs dependencies in order, substituting {previous} with the prior result.",
           "Use task_list for status, task_wait with ids when blocked, task_cancel to stop, and task_merge with worker id after reviewing isolated changes.",
           "Writes default to isolated worktrees; chain defaults to shared files. Read-only specialists skip worktrees. Background never auto-merges; merge applies only to blocking modes.",
-          "Give each task paths, acceptance, and constraints: workers do not see this conversation. continue_from resumes a completed worker's result; merge its isolated files first if needed.",
+          "Give each task paths, acceptance, and constraints: workers do not see this conversation. continue_from resumes a finished worker's conversation history (completed, failed, timed out, or aborted); merge its isolated files first if needed.",
           manager.routingGuidance?.(),
         ].filter(Boolean).join(" ");
       },
@@ -1130,7 +1176,12 @@ export function formatSubagentResult(
     );
   }
   if (worker.result?.diff) {
-    lines.push(`diff:\n${worker.result.diff.slice(0, 1500)}`);
+    const previewLimit = 4_000;
+    const diffText =
+      worker.result.diff.length > previewLimit
+        ? `${worker.result.diff.slice(0, previewLimit)}\n\n[... diff truncated to ${previewLimit} characters; inspect worktree]`
+        : worker.result.diff;
+    lines.push(`diff:\n${diffText}`);
   }
   return lines.join("\n");
 }
@@ -1164,4 +1215,68 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | und
   return Promise.race([promise, timeout]).finally(() => {
     if (timer) clearTimeout(timer);
   });
+}
+
+/**
+ * Prepares a worker's conversation history for `continue_from`: bounds total
+ * length while retaining the opening prompt/summary and repairs any dangling
+ * `tool_use` blocks without matching `tool_result` responses.
+ */
+export function sanitizeResumedHistory(messages: readonly Message[], maxMessages = 120): Message[] {
+  const cloneMessage = (message: Message): Message => ({
+    ...message,
+    content: message.content.map((block) => ({ ...block })),
+    ...(message.metadata ? { metadata: { ...message.metadata } } : {}),
+  });
+
+  let selected: Message[];
+  if (messages.length <= maxMessages || maxMessages < 2) {
+    selected = messages.map(cloneMessage);
+  } else {
+    const head = cloneMessage(messages[0]!);
+    let tail = messages.slice(-(maxMessages - 1)).map(cloneMessage);
+    while (tail.length > 0 && tail[0]!.role === "tool") {
+      tail = tail.slice(1);
+    }
+    selected = [head, ...tail];
+  }
+
+  const repaired: Message[] = [];
+  for (let index = 0; index < selected.length; index += 1) {
+    const current = selected[index]!;
+    repaired.push(current);
+    if (current.role !== "assistant") continue;
+
+    const toolUses = current.content.filter((block) => block.type === "tool_use");
+    if (toolUses.length === 0) continue;
+
+    const answeredIds = new Set<string>();
+    let cursor = index + 1;
+    while (cursor < selected.length && selected[cursor]!.role === "tool") {
+      const toolMsg = selected[cursor]!;
+      repaired.push(toolMsg);
+      for (const block of toolMsg.content) {
+        if (block.type === "tool_result") answeredIds.add(block.tool_use_id);
+      }
+      cursor += 1;
+    }
+
+    const missing = toolUses.filter((block) => !answeredIds.has(block.id));
+    if (missing.length > 0) {
+      repaired.push({
+        id: `resumed-missing-tool-${current.id}`,
+        role: "tool",
+        content: missing.map((block) => ({
+          type: "tool_result" as const,
+          tool_use_id: block.id,
+          content: "Previous worker stopped before this tool completed.",
+          is_error: true,
+        })),
+        metadata: { synthetic: true },
+      });
+    }
+    index = cursor - 1;
+  }
+
+  return repaired;
 }

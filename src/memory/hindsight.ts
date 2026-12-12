@@ -57,6 +57,7 @@ export class HindsightMemory {
         limit: z.number().int().positive().default(10),
       }),
       readOnly: true,
+      concurrency: "shared",
       execute: (args) => {
         if (!this.enabled()) throw new Error("Long-term memory is off. Enable it in Settings to read project notes.");
         const request = args as { query?: string; file_path?: string; limit: number };

@@ -286,15 +286,90 @@ export const LspServerConfigSchema = z.object({
 });
 export type LspServerConfig = z.infer<typeof LspServerConfigSchema>;
 
-export const McpServerConfigSchema = z
+const MCP_TYPE_ALIASES: Record<string, "stdio" | "http" | "sse"> = {
+  stdio: "stdio",
+  local: "stdio",
+  http: "http",
+  remote: "http",
+  "streamable-http": "http",
+  streamable_http: "http",
+  streamablehttp: "http",
+  sse: "sse",
+};
+
+/** Normalizes ecosystem MCP server entries (Claude, OpenCode, OMP, Pi, Cursor, VS Code) to Orchivox schema fields. */
+export function normalizeRawMcpServer(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const input = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = { ...input };
+
+  if (out.url === undefined) {
+    const aliasUrl = input.serverUrl ?? input.httpUrl;
+    if (aliasUrl !== undefined) out.url = aliasUrl;
+  }
+  if (Array.isArray(input.command)) {
+    const parts = input.command.filter((entry): entry is string => typeof entry === "string");
+    if (parts.length > 0) {
+      out.command = parts[0];
+      const tail = parts.slice(1);
+      const existingArgs = Array.isArray(input.args)
+        ? input.args.filter((entry): entry is string => typeof entry === "string")
+        : [];
+      out.args = [...tail, ...existingArgs];
+    }
+  }
+  if (out.env === undefined && input.environment !== undefined) {
+    out.env = input.environment;
+  }
+  if (out.enabled === undefined && typeof input.disabled === "boolean") {
+    out.enabled = !input.disabled;
+  }
+  if (out.request_timeout_ms === undefined && typeof input.timeout === "number") {
+    out.request_timeout_ms = input.timeout;
+  }
+  if (out.include_tools === undefined && input.includeTools !== undefined) {
+    out.include_tools = input.includeTools;
+  }
+  if (out.exclude_tools === undefined) {
+    const excluded = input.excludeTools ?? input.disabledTools;
+    if (excluded !== undefined) out.exclude_tools = excluded;
+  }
+  if (out.allow_in_plan === undefined && typeof input.allowInPlan === "boolean") {
+    out.allow_in_plan = input.allowInPlan;
+  }
+  if (out.read_only_tools === undefined && input.readOnlyTools !== undefined) {
+    out.read_only_tools = input.readOnlyTools;
+  }
+
+  if (out.transport === undefined) {
+    const rawType = typeof input.type === "string" ? input.type.trim().toLowerCase() : undefined;
+    if (rawType && MCP_TYPE_ALIASES[rawType]) {
+      out.transport = MCP_TYPE_ALIASES[rawType];
+    } else if (typeof out.url === "string" && out.command === undefined) {
+      out.transport = "http";
+    } else if (typeof out.command === "string") {
+      out.transport = "stdio";
+    }
+  }
+  return out;
+}
+
+const RawMcpServerSchema = z
   .object({
     transport: z.enum(["stdio", "http", "sse"]).default("stdio"),
     command: z.string().min(1).optional(),
     args: z.array(z.string()).default([]),
+    cwd: z.string().min(1).optional(),
     url: z.url().optional(),
     headers: z.record(z.string(), z.string()).default({}),
     env: z.record(z.string(), z.string()).default({}),
+    connect_timeout_ms: z.number().int().min(1).max(2_147_483_647).optional(),
+    request_timeout_ms: z.number().int().min(1).max(2_147_483_647).optional(),
     enabled: z.boolean().default(true),
+    include_tools: z.array(z.string().min(1)).optional(),
+    exclude_tools: z.array(z.string().min(1)).optional(),
+    allow_in_plan: z.boolean().optional(),
+    read_only_tools: z.array(z.string().min(1)).optional(),
     oauth: z.object({
       client_id: z.string().min(1).max(2048).optional(),
       issuer: z.url().optional(),
@@ -305,11 +380,16 @@ export const McpServerConfigSchema = z
   .refine((value) => (value.transport === "stdio" ? value.command !== undefined : value.url !== undefined), {
     message: "stdio transport requires command, http and sse transports require url",
   });
+
+export const McpServerConfigSchema = z.preprocess(
+  (raw) => normalizeRawMcpServer(raw) ?? raw,
+  RawMcpServerSchema,
+);
 export type McpServerConfig = z.infer<typeof McpServerConfigSchema>;
 
 export const McpLifecycleConfigSchema = z.object({
   connect_concurrency: z.number().int().min(1).max(32).default(4),
-  connect_timeout_ms: z.number().int().min(1).default(10000),
+  connect_timeout_ms: z.number().int().min(1).default(30000),
   request_timeout_ms: z.number().int().min(1).default(60000),
   reconnect_attempts: z.number().int().min(0).max(10).default(2),
   reconnect_delay_ms: z.number().int().min(1).default(500),
@@ -317,6 +397,12 @@ export const McpLifecycleConfigSchema = z.object({
   max_catalog_pages: z.number().int().min(1).max(1000).default(100),
 });
 export type McpLifecycleConfig = z.infer<typeof McpLifecycleConfigSchema>;
+
+export const McpConfigSchema = z.object({
+  servers: z.record(z.string().min(1), McpServerConfigSchema).default({}),
+  lifecycle: McpLifecycleConfigSchema.prefault({}),
+  auto_discover: z.boolean().default(true),
+});
 
 export const FilesystemPermissionsSchema = z.object({
   read: z.array(z.string().min(1)).default(["**/*"]),
@@ -348,9 +434,26 @@ export type HookCommand = z.infer<typeof HookCommandSchema>;
 export const HooksConfigSchema = z.object({
   pre_tool_use: z.array(HookCommandSchema).default([]),
   post_tool_use: z.array(HookCommandSchema).default([]),
+  before_turn: z.array(HookCommandSchema).default([]),
+  after_turn: z.array(HookCommandSchema).default([]),
+  before_model_call: z.array(HookCommandSchema).default([]),
+  after_model_call: z.array(HookCommandSchema).default([]),
   on_stop: z.array(HookCommandSchema).default([]),
+  on_error: z.array(HookCommandSchema).default([]),
+  session_start: z.array(HookCommandSchema).default([]),
+  session_end: z.array(HookCommandSchema).default([]),
+  on_compaction: z.array(HookCommandSchema).default([]),
 });
 export type HooksConfig = z.infer<typeof HooksConfigSchema>;
+
+export const PluginsConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  paths: z.array(z.string().min(1)).default([]),
+  disabled: z.array(z.string().min(1)).default([]),
+  config: z.record(z.string(), z.record(z.string(), z.unknown())).default({}),
+  process_timeout_ms: z.number().int().positive().default(30_000),
+});
+export type PluginsConfig = z.infer<typeof PluginsConfigSchema>;
 
 export const SandboxPermissionsSchema = z.object({
   filesystem: FilesystemPermissionsSchema.prefault({}),
@@ -452,7 +555,7 @@ export const LimitsConfigSchema = z.object({
 export type LimitsConfig = z.infer<typeof LimitsConfigSchema>;
 
 export const ToolsConfigSchema = z.object({
-  max_concurrent: z.number().int().min(1).max(16).default(4),
+  max_concurrent: z.number().int().min(1).max(16).default(8),
   eval_max_kernels: z.number().int().min(1).max(32).default(8),
   eval_idle_seconds: z.number().int().min(60).max(3600).default(600),
   // Off by default. read-only batches read tools; full adds file edits.
@@ -537,7 +640,7 @@ export const OrchestrationConfigSchema = z.object({
   max_concurrent_workers: z.number().int().min(1).max(8).default(4),
   worker_timeout_seconds: z.number().int().nonnegative().default(0),
   /** off: no fallback. main: retry a retryable worker provider failure on the session mode model. */
-  worker_fallback: WorkerFallbackModeSchema.default("off"),
+  worker_fallback: WorkerFallbackModeSchema.default("main"),
   /** Coordinator availability; every policy leaves the delegation decision to the main agent. */
   auto_delegate: AutoDelegateModeSchema.default("always"),
   delegation: DelegationPolicySchema.default("balanced"),
@@ -654,13 +757,9 @@ export const AppConfigSchema = z.object({
       servers: z.record(z.string().min(1), LspServerConfigSchema).default({}),
     })
     .prefault({}),
-  mcp: z
-    .object({
-      servers: z.record(z.string().min(1), McpServerConfigSchema).default({}),
-      lifecycle: McpLifecycleConfigSchema.prefault({}),
-    })
-    .prefault({}),
+  mcp: McpConfigSchema.prefault({}),
   hooks: HooksConfigSchema.prefault({}),
+  plugins: PluginsConfigSchema.prefault({}),
   approvals: ApprovalsConfigSchema.prefault({}),
   permissions: z.array(PermissionRuleSchema).default([]),
   sandbox: SandboxConfigSchema.prefault({}),

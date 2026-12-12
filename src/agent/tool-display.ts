@@ -89,6 +89,17 @@ export function toolDisplay(name: string, args: Record<string, unknown> = {}): T
     const detail = [args.server, args.uri ?? args.uriTemplate ?? (name === "mcp_prompts" ? args.name : undefined)].filter((value) => typeof value === "string").join(" · ");
     return detail ? { label, detail: truncate(detail, 72) } : { label };
   }
+  if (name.startsWith("mcp__")) {
+    const rest = name.slice("mcp__".length);
+    const separator = rest.indexOf("__");
+    if (separator > 0) {
+      const server = rest.slice(0, separator);
+      const rawTool = rest.slice(separator + 2);
+      const label = `${server}: ${humanizeToolName(rawTool)}`;
+      const detail = stringArg(args, "query", "url", "uri", "path", "filePath", "repo", "repository", "libraryName", "topic", "id", "name", "command", "sql");
+      return detail ? { label, detail: truncate(detail, 72) } : { label };
+    }
+  }
   const label = LABELS[name] ?? humanizeToolName(name);
   const detail = detailFor(name, args);
   return detail ? { label, detail: truncate(detail, 72) } : { label };

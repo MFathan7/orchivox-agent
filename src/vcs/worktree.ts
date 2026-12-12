@@ -28,6 +28,17 @@ export class WorktreeManager {
     return `agent/worker-${workerId}`;
   }
 
+  async isGitRepository(): Promise<boolean> {
+    const inside = await runGit(this.root, ["rev-parse", "--is-inside-work-tree"], {
+      allowFailure: true,
+    });
+    if (inside.exitCode !== 0 || inside.stdout.trim() !== "true") return false;
+    const head = await runGit(this.root, ["rev-parse", "--verify", "HEAD"], {
+      allowFailure: true,
+    });
+    return head.exitCode === 0;
+  }
+
   async createWorktree(workerId: string): Promise<string> {
     assertWorkerId(workerId);
     await mkdir(this.worktreesDir, { recursive: true });

@@ -378,6 +378,8 @@ export const ErrorEventSchema = z.object({
   code: z.string().min(1),
   message: z.string().min(1),
   recoverable: z.boolean().default(false),
+  tool_call_id: z.string().min(1).optional(),
+  tool_name: z.string().min(1).optional(),
 });
 export type ErrorEvent = z.infer<typeof ErrorEventSchema>;
 

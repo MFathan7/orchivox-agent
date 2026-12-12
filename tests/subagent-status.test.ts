@@ -188,7 +188,7 @@ test("parallel activity shows up to four tool and worker rows before results arr
     app.rerender(view(afterFirst));
     await screenShows("• Reading file · src/sample-4.ts");
     expect(screen).not.toContain("• Reading file · src/sample-0.ts");
-    expect(screen).toContain("Done");
+    expect(screen).toContain("● Read src/sample-0.ts");
 
     const afterSecond: ChatToolCallView[] = [afterFirst[0], { ...calls[1], status: "error", output: "Read failed." }, ...calls.slice(2)];
     app.rerender(view(afterSecond));

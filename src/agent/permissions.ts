@@ -410,7 +410,7 @@ export function parseToolRule(ruleInput: ToolRulePattern | string): ToolRulePatt
     return ruleInput;
   }
 
-  const match = /^([a-zA-Z0-9_-]+)\(([^)]+)\)\s*(?:->\s*([a-zA-Z]+))?$/.exec(ruleInput.trim());
+  const match = /^([a-zA-Z0-9_*-]+)\(([^)]+)\)\s*(?:->\s*([a-zA-Z]+))?$/.exec(ruleInput.trim());
   if (match) {
     const toolName = match[1];
     const pattern = match[2].trim();
@@ -1139,7 +1139,7 @@ export class GranularPermissionEngine extends EventEmitter {
   }
 
   async check(
-    tool: { name: string; readOnly: boolean },
+    tool: { name: string; readOnly: boolean; allowInPlan?: boolean },
     mode: AgentMode,
     args?: Record<string, unknown>,
     rules: readonly ToolRulePattern[] = [],
@@ -1149,7 +1149,7 @@ export class GranularPermissionEngine extends EventEmitter {
   }
 
   async checkPermission(
-    tool: { name: string; readOnly: boolean },
+    tool: { name: string; readOnly: boolean; allowInPlan?: boolean },
     args: Record<string, unknown>,
     mode: AgentMode,
     toolCallId = `call-${Date.now()}`,
@@ -1175,8 +1175,26 @@ export class GranularPermissionEngine extends EventEmitter {
       if (externalRule?.action === "ask") externalAsk = true;
     }
 
+    const isMcpTool =
+      tool.name.startsWith("mcp__") || tool.name === "mcp_resources" || tool.name === "mcp_prompts";
+    const targetKey = this.extractTargetKey(tool.name, args);
+    const matchedRule = this.matchConfigRule(tool.name, targetKey, extraRules);
+    let forceApproval = false;
+    if (matchedRule) {
+      if (matchedRule.action === "deny") {
+        return {
+          allowed: false,
+          reason: `Denied by configuration rule: ${matchedRule.raw}`,
+        };
+      }
+      if (matchedRule.action === "ask") forceApproval = true;
+    }
+
     if (mode === "plan") {
-      if (!externalAsk && (tool.readOnly || tool.name === "write_plan" || tool.name === "spawn_subagents")) {
+      if (isMcpTool && matchedRule?.action === "allow" && !externalAsk) {
+        return { allowed: true };
+      }
+      if (!externalAsk && !forceApproval && (tool.readOnly || tool.allowInPlan || tool.name === "write_plan" || tool.name === "spawn_subagents")) {
         return { allowed: true };
       }
       if ((tool.name === "shell" || tool.name === "bash") && typeof args.command === "string") {
@@ -1193,7 +1211,7 @@ export class GranularPermissionEngine extends EventEmitter {
           };
         }
       }
-      if (!externalAsk) {
+      if (!externalAsk && !forceApproval) {
         return {
           allowed: false,
           reason: `Tool "${tool.name}" modifies files or state, and PLAN mode only allows read-only tools.`,
@@ -1208,18 +1226,8 @@ export class GranularPermissionEngine extends EventEmitter {
       };
     }
 
-    const targetKey = this.extractTargetKey(tool.name, args);
-    const matchedRule = this.matchConfigRule(tool.name, targetKey, extraRules);
-    let forceApproval = false;
     if (matchedRule) {
       if (matchedRule.action === "allow") return { allowed: true };
-      if (matchedRule.action === "deny") {
-        return {
-          allowed: false,
-          reason: `Denied by configuration rule: ${matchedRule.raw}`,
-        };
-      }
-      forceApproval = true;
     }
 
     const sessionAllowed =
@@ -1407,17 +1415,23 @@ export class GranularPermissionEngine extends EventEmitter {
     extraRules: readonly ToolRulePattern[] = [],
   ): ToolRulePattern | undefined {
     const shellTarget = SHELL_TOOL_NAMES.has(toolName) || toolName === "bg_start";
-    const sameShellTool = (left: string, right: string): boolean =>
-      (left === "shell" || left === "bash") && (right === "shell" || right === "bash");
+    const matchToolName = (pattern: string, candidate: string): boolean => {
+      if (pattern === "*" || pattern === candidate) return true;
+      if ((pattern === "shell" || pattern === "bash") && (candidate === "shell" || candidate === "bash")) {
+        return true;
+      }
+      if (!pattern.includes("*")) return false;
+      const escaped = pattern.split("*").map((part) => part.replace(/[.+^${}()|[\]\\]/g, "\\$&")).join(".*");
+      return new RegExp(`^${escaped}$`).test(candidate);
+    };
     const match = (rules: readonly ToolRulePattern[]): ToolRulePattern | undefined => {
       for (let index = rules.length - 1; index >= 0; index -= 1) {
         const rule = rules[index];
-        if (
-          rule.toolName !== "*" &&
-          rule.toolName !== toolName &&
-          !sameShellTool(rule.toolName, toolName)
-        ) {
+        if (!matchToolName(rule.toolName, toolName)) {
           continue;
+        }
+        if (rule.pattern.trim() === "*") {
+          return rule;
         }
         if (shellTarget) {
           // Shell targets are commands, not paths: a path glob would refuse to
