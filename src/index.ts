@@ -585,9 +585,16 @@ export async function main(
     const gateway = new AgentGatewayServer({
       runner: runtime.orchestrator,
       apiKey: runtime.config.inbound_server.api_key,
+      enableA2A: runtime.config.inbound_server.enable_a2a,
+      agentName: runtime.config.inbound_server.agent_name,
+      agentDescription: runtime.config.inbound_server.agent_description,
+      publicUrl: runtime.config.inbound_server.public_url,
     });
-    const server = gateway.serve(options.port ?? runtime.config.inbound_server.port, "127.0.0.1");
-    print(`inbound gateway listening on http://127.0.0.1:${server.port}`);
+    const server = gateway.serve(
+      options.port ?? runtime.config.inbound_server.port,
+      runtime.config.inbound_server.hostname,
+    );
+    print(`inbound gateway listening on http://${runtime.config.inbound_server.hostname}:${server.port}`);
     return {
       close: async () => {
         server.stop(true);
@@ -597,7 +604,11 @@ export async function main(
   }
 
   if (options.command === "mcp") {
-    const toolServer = new McpToolServer({ registry: runtime.orchestrator.registry, mode: "build" });
+    const toolServer = new McpToolServer({
+      registry: runtime.orchestrator.registry,
+      runner: runtime.orchestrator,
+      mode: "build",
+    });
     await toolServer.startStdio();
     return {
       close: async () => {

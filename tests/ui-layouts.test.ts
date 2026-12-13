@@ -14,10 +14,27 @@ import { resolveProjectState } from "../src/runtime-paths";
 import { OrchivoxApp, type ChatEntryView, type OrchivoxAppProps } from "../src/tui/app";
 import { copyTextToClipboard } from "../src/tui/clipboard";
 import { FrameClock } from "../src/tui/frame-clock";
-import { contrastRatio } from "../src/tui/motion";
+import { buildActivityPhrases, extractThinkingHeadline } from "../src/tui/activity-label";
+import {
+  SHIMMER_CYCLE_MS,
+  SHIMMER_HALF_CYCLE_MS,
+  SHIMMER_PAUSE_MS,
+  SHIMMER_SWEEP_MS,
+  contrastRatio,
+  shimmerCenter,
+} from "../src/tui/motion";
 import { rowContent } from "../src/tui/rows";
 import { displayWidth } from "../src/tui/text-wrap";
-import { DEFAULT_THEME, THEME_NAMES, THEMES, getTheme, resolveThemeSelection, type ThemeSelection } from "../src/tui/theme";
+import {
+  DEFAULT_THEME,
+  REASONING_COLORS,
+  THEME_NAMES,
+  THEMES,
+  getTheme,
+  reasoningEffortColor,
+  resolveThemeSelection,
+  type ThemeSelection,
+} from "../src/tui/theme";
 import { buildTranscriptRows } from "../src/tui/transcript-lines";
 import { ScrollableChatViewport } from "../src/tui/viewport";
 import { UI_LAYOUTS, type UiLayout } from "../src/types/ui-layout";
@@ -838,7 +855,7 @@ test("Shift+arrows step reasoning by mode and assemble MAX in the input frame", 
       const colors = letterColors(-1);
       expect(colors).toHaveLength(3);
       expect(colors[1]).toBeDefined();
-      expect(colors[1]).not.toBe("255;102;102");
+      expect(colors[1]).not.toBe("255;85;102");
     }
     expect(inputRule(-1)).toContain("━");
     expect(draftRow()).toBe(originalDraftRow);
@@ -848,16 +865,18 @@ test("Shift+arrows step reasoning by mode and assemble MAX in the input frame", 
     advanceSweep(900);
     await waitFor(() => inputRule(-1).includes("MAX"));
     const joined = inputRule(-1);
+    expect(joined).toContain("┫MAX┣");
+    expect(joined).toMatch(/[█▓▒]/);
     expect(joined.indexOf("M")).toBeGreaterThan(approaching.indexOf("M"));
     expect(joined.indexOf("A")).toBe(center);
     expect(joined.indexOf("X")).toBeLessThan(approaching.indexOf("X"));
-    if (trueColor) expect(letterColors(-1)).toEqual(["255;102;102", "255;102;102", "255;102;102"]);
+    if (trueColor) expect(letterColors(-1)).toEqual(["255;85;102", "255;85;102", "255;85;102"]);
     advanceSweep(1430);
     await waitFor(() => inputRule(-1) !== joined);
     expect(inputRule(-1)).toContain("MAX");
     if (trueColor) {
       expect(letterColors(-1)).toHaveLength(3);
-      expect(letterColors(-1)).not.toContain("255;102;102");
+      expect(letterColors(-1)).not.toContain("255;85;102");
     }
     expect(selections).toEqual([["build", "low", "shortcut"], ["build", "high", "shortcut"], ["build", "max", "shortcut"]]);
     expect(screen).toContain("keep this draft");
@@ -910,7 +929,7 @@ test("Shift+arrows step reasoning by mode and assemble MAX in the input frame", 
       expect(draftRow()).toBe(row);
       advanceSweep(900);
       await waitFor(() => inputRule(sweepRow).includes("MAX"));
-      if (trueColor && layout === "compact") expect(letterColors(sweepRow)).toEqual(["166;32;50", "166;32;50", "166;32;50"]);
+      if (trueColor && layout === "compact") expect(letterColors(sweepRow)).toEqual(["176;16;42", "176;16;42", "176;16;42"]);
       advanceSweep(1650);
       await waitFor(() => callbacks.size === 0 && !inputRule(sweepRow).includes("━"));
     }
@@ -1087,5 +1106,144 @@ test("authentic Claude, Codex, and Pi color palettes register and meet WCAG 4.5:
     for (const fg of foregrounds) {
       expect(contrastRatio(fg, theme.background)).toBeGreaterThanOrEqual(4.5);
     }
+  }
+});
+
+test("shimmerCenter sweeps left to right, pauses 1s, reverses right to left, and pauses 1s", () => {
+  expect(SHIMMER_PAUSE_MS).toBe(1000);
+  expect(SHIMMER_HALF_CYCLE_MS).toBe(SHIMMER_SWEEP_MS + 1000);
+  expect(SHIMMER_CYCLE_MS).toBe(SHIMMER_HALF_CYCLE_MS * 2);
+
+  const width = 20;
+  const start = shimmerCenter(0, width)!;
+  const midForward = shimmerCenter(SHIMMER_SWEEP_MS / 2, width)!;
+  const endForward = shimmerCenter(SHIMMER_SWEEP_MS - 1, width)!;
+  expect(start).toBeLessThan(midForward);
+  expect(midForward).toBeLessThan(endForward);
+
+  // First 1s rest pause
+  expect(shimmerCenter(SHIMMER_SWEEP_MS, width)).toBeUndefined();
+  expect(shimmerCenter(SHIMMER_SWEEP_MS + 500, width)).toBeUndefined();
+  expect(shimmerCenter(SHIMMER_HALF_CYCLE_MS - 1, width)).toBeUndefined();
+
+  // Reverse right to left
+  const startBack = shimmerCenter(SHIMMER_HALF_CYCLE_MS, width)!;
+  const midBack = shimmerCenter(SHIMMER_HALF_CYCLE_MS + SHIMMER_SWEEP_MS / 2, width)!;
+  const endBack = shimmerCenter(SHIMMER_HALF_CYCLE_MS + SHIMMER_SWEEP_MS - 1, width)!;
+  expect(startBack).toBeGreaterThan(midBack);
+  expect(midBack).toBeGreaterThan(endBack);
+
+  // Second 1s rest pause before repeating
+  expect(shimmerCenter(SHIMMER_HALF_CYCLE_MS + SHIMMER_SWEEP_MS, width)).toBeUndefined();
+  expect(shimmerCenter(SHIMMER_CYCLE_MS - 1, width)).toBeUndefined();
+  expect(shimmerCenter(SHIMMER_CYCLE_MS, width)).toBeCloseTo(start, 4);
+});
+
+test("extractThinkingHeadline and buildActivityPhrases support reasoning and non-reasoning models", () => {
+  expect(extractThinkingHeadline("**Inspecting auth flow**\nLet me verify tokens.")).toBe("Inspecting auth flow");
+  expect(
+    extractThinkingHeadline("**First phase**\nWait\n**Verifying edge cases in router**"),
+  ).toBe("Verifying edge cases in router");
+  expect(
+    extractThinkingHeadline("### Comparing theme contrasts\n```ts\nconst x = 1;\n```"),
+  ).toBe("Comparing theme contrasts");
+  expect(
+    extractThinkingHeadline("Checking theme files first.\n```ts\nconst x = 1;\n```\nVerified theme contrast ratio."),
+  ).toBe("Verified theme contrast ratio.");
+  expect(extractThinkingHeadline("```ts\nconst x = 1;\n```\n---\n{}")).toBeUndefined();
+
+  const reasoningPhrases = buildActivityPhrases({
+    answering: false,
+    thinkingText: "**Mapping subagent mailbox**\nChecking session scope.",
+    completedTools: 0,
+  });
+  expect(reasoningPhrases).toEqual(["Thinking · Mapping subagent mailbox"]);
+
+  const nonReasoningRead = buildActivityPhrases({
+    answering: false,
+    lastToolName: "read_file",
+    lastToolTarget: "src/tui/motion.tsx",
+    completedTools: 1,
+  });
+  expect(nonReasoningRead[0]).toBe("Thinking");
+  expect(nonReasoningRead).toContain("Reviewing motion.tsx");
+
+  const idleNonReasoning = buildActivityPhrases({
+    answering: false,
+    completedTools: 0,
+  });
+  expect(idleNonReasoning).toEqual(["Thinking", "Analyzing request", "Mapping approach", "Working through details"]);
+
+  expect(buildActivityPhrases({ answering: true, completedTools: 2 })[0]).toBe("Answering");
+});
+
+test("reasoning effort colors cover default/low/high/xhigh/max, meet WCAG 4.5:1 across themes, and render in top bar", async () => {
+  for (const name of THEME_NAMES) {
+    const theme = getTheme(name);
+    for (const effort of ["default", "low", "medium", "high", "xhigh", "max"] as const) {
+      const hex = reasoningEffortColor(effort, theme);
+      expect(hex).toBe(REASONING_COLORS[theme.appearance][effort]);
+      expect(contrastRatio(hex, theme.background)).toBeGreaterThanOrEqual(4.5);
+    }
+    expect(reasoningEffortColor("off", theme)).toBe(theme.muted);
+  }
+
+  const router = new ProviderRouter(AppConfigSchema.parse({
+    providers: {
+      test: {
+        kind: "openai",
+        base_url: "http://127.0.0.1:1",
+        models: ["m1"],
+        model_capabilities: { m1: { reasoning: true, reasoning_efforts: ["low", "high", "xhigh", "max"] } },
+      },
+    },
+    roles: { main_model: { provider: "test", model: "m1" } },
+  }));
+  const stdin = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {}, ref() {}, unref() {} });
+  let screen = "";
+  let rawScreen = "";
+  const stdout = Object.assign(new Writable({
+    write(chunk, _encoding, callback) {
+      const frame = chunk.toString();
+      rawScreen = frame;
+      screen = stripVTControlCharacters(frame);
+      callback();
+    },
+  }), { isTTY: true, columns: 80, rows: 24 });
+
+  const props: OrchivoxAppProps = {
+    layout: "orchivox",
+    router,
+    entries: [],
+    mode: "build",
+    reasoningEffort: "default",
+    onModeChange() {},
+  };
+  const app = render(React.createElement(OrchivoxApp, { ...props }), {
+    stdin: stdin as unknown as NodeJS.ReadStream,
+    stdout: stdout as unknown as NodeJS.WriteStream,
+    debug: true,
+    patchConsole: false,
+  });
+
+  const hexToRgbTuple = (hex: string) =>
+    `${parseInt(hex.slice(1, 3), 16)};${parseInt(hex.slice(3, 5), 16)};${parseInt(hex.slice(5, 7), 16)}`;
+
+  try {
+    const levels = ["default", "low", "high", "xhigh", "max"] as const;
+    for (const level of levels) {
+      app.rerender(React.createElement(OrchivoxApp, { ...props, reasoningEffort: level }));
+      const deadline = Date.now() + 1000;
+      while (!screen.includes(`[${level}]`) && Date.now() < deadline) await Bun.sleep(5);
+      expect(screen).toContain(`[${level}]`);
+      if (process.env.FORCE_COLOR === "3") {
+        const expectedRgb = hexToRgbTuple(REASONING_COLORS.dark[level]);
+        expect(rawScreen).toContain(`\x1b[38;2;${expectedRgb}m`);
+      }
+    }
+  } finally {
+    app.unmount();
+    app.cleanup();
+    stdin.destroy();
   }
 });

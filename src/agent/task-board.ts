@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { AgentMode } from "../types/schema";
 import type { AgentTool, ToolRegistry } from "../tools/registry";
 import { currentTurnContext } from "./turn-context";
+import type { AgentMessageBus } from "./agent-bus";
 import { formatSubagentResult, type SubagentManager } from "./subagent";
 
 export const TaskStateSchema = z.enum([
@@ -112,6 +113,7 @@ export interface TaskBoardOptions {
   /** Wait for background subagents that are not board tasks. */
   waitForSubagents?: (signal?: AbortSignal) => Promise<void>;
   subagents?: SubagentManager;
+  agentBus?: AgentMessageBus;
   onUpdate?: (task: TaskItem) => void;
   store?: TaskStore;
 }
@@ -134,6 +136,7 @@ export class TaskBoard {
   private readonly maxTasks: number;
   private readonly waitForSubagents: ((signal?: AbortSignal) => Promise<void>) | undefined;
   private readonly subagents?: SubagentManager;
+  private readonly agentBus?: AgentMessageBus;
   private readonly onUpdate: ((task: TaskItem) => void) | undefined;
   private readonly store: TaskStore | undefined;
   private active = 0;
@@ -149,6 +152,7 @@ export class TaskBoard {
     this.maxTasks = Math.max(1, options.maxTasks ?? 10);
     this.waitForSubagents = options.waitForSubagents;
     this.subagents = options.subagents;
+    this.agentBus = options.agentBus;
     this.onUpdate = options.onUpdate;
     this.store = options.store;
     if (this.store) this.hydrate(this.store.loadTasks());
@@ -746,34 +750,73 @@ export class TaskBoard {
         const timer = setTimeout(() => deadline.abort(), request.timeout_seconds * 1000);
         const signal = context?.signal
           ? AbortSignal.any([context.signal, deadline.signal]) : deadline.signal;
+        const waitController = new AbortController();
+        const questionController = new AbortController();
+        const waitSignal = AbortSignal.any([signal, waitController.signal]);
+        const questionSignal = AbortSignal.any([signal, questionController.signal]);
         try {
           let output = "";
-          if (this.subagents) {
-            const ids = request.ids?.flatMap((id) => {
-              const task = this.tasks.get(id);
-              if (task && !this.ownsTask(task)) throw new Error(`unknown task "${id}" in this session`);
-              return task ? (task.workerId ? [task.workerId] : []) : [id];
-            });
-            if (request.wait_for === "all" && !ids && currentTurnContext()?.mode !== "plan") {
-              await Promise.all([
-                this.waitForIdle(signal),
-                this.subagents.waitForWorkers({ waitFor: "all", signal }).then((workers) => {
-                  output = this.formatWaitResults(workers);
-                }),
-              ]);
+          const ids = request.ids?.flatMap((id) => {
+            const task = this.tasks.get(id);
+            if (task && !this.ownsTask(task)) throw new Error(`unknown task "${id}" in this session`);
+            return task ? (task.workerId ? [task.workerId] : []) : [id];
+          });
+          const sessionId = currentTurnContext()?.sessionId ?? "default";
+
+          const runWait = async () => {
+            if (this.subagents) {
+              if (request.wait_for === "all" && !ids && currentTurnContext()?.mode !== "plan") {
+                await Promise.all([
+                  this.waitForIdle(waitSignal),
+                  this.subagents.waitForWorkers({ waitFor: "all", signal: waitSignal }).then((workers) => {
+                    output = this.formatWaitResults(workers);
+                  }),
+                ]);
+              } else {
+                const workers = await this.subagents.waitForWorkers({ ids, waitFor: request.wait_for, signal: waitSignal });
+                output = this.formatWaitResults(workers);
+              }
             } else {
-              const workers = await this.subagents.waitForWorkers({ ids, waitFor: request.wait_for, signal });
-              output = this.formatWaitResults(workers);
+              await Promise.all([
+                this.waitForIdle(waitSignal),
+                this.waitForSubagents?.(waitSignal) ?? Promise.resolve(),
+              ]);
+            }
+            return { kind: "done" as const };
+          };
+
+          const waitPromise = runWait();
+          waitPromise.catch(() => {});
+
+          if (this.agentBus) {
+            const questionPromise = this.agentBus
+              .waitForQuestion(sessionId, ids, questionSignal)
+              .then((question) => (question ? { kind: "question" as const, question } : undefined));
+            const winner = await Promise.race([
+              waitPromise,
+              questionPromise.then((result) => result ?? new Promise<never>(() => {})),
+            ]);
+            if (winner.kind === "question") {
+              waitController.abort();
+              const q = winner.question;
+              return [
+                `Worker ${q.from} asked a question (question_id=${q.id}):`,
+                q.body,
+                `Reply with agent_send_message(to="${q.from}", reply_to="${q.id}", message="...") and call task_wait again if needed.`,
+                this.formatActivity(),
+              ]
+                .filter(Boolean)
+                .join("\n\n");
             }
           } else {
-            await Promise.all([
-              this.waitForIdle(signal),
-              this.waitForSubagents?.(signal) ?? Promise.resolve(),
-            ]);
+            await waitPromise;
           }
+
           return [deadline.signal.aborted ? "Wait timed out; workers keep running." : "", output, this.formatActivity()]
             .filter(Boolean).join("\n\n");
         } finally {
+          questionController.abort();
+          waitController.abort();
           clearTimeout(timer);
         }
       },

@@ -66,6 +66,7 @@ import {
   DEFAULT_THEME,
   ThemeProvider,
   getTheme,
+  reasoningEffortColor,
   type TerminalAppearance,
   type ThemeName,
   type ThemeSelection,
@@ -615,9 +616,16 @@ export function OrchivoxApp(props: OrchivoxAppProps) {
   const [escArmed, setEscArmed] = React.useState(false);
   const escTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const streaming = busy || Boolean(streamingText);
-  const completedTools = (props.liveEntry?.toolCalls ?? []).filter(
+  const completedCalls = (liveEntry?.toolCalls ?? []).filter(
     (call) => call.status !== undefined && call.status !== "running",
-  ).length;
+  );
+  const completedTools = completedCalls.length;
+  const openThinkingSegment = liveEntry?.thinkingSegments?.findLast(
+    (segment) => segment.kind !== "text" && segment.completedAt === undefined,
+  );
+  const activeThinkingText = openThinkingSegment?.text ?? (
+    !liveEntry?.thinkingSegments?.length ? liveEntry?.thinking : undefined
+  );
   const runningCalls = (liveEntry?.toolCalls ?? []).filter(
     (call) => call.status === "running",
   );
@@ -824,7 +832,14 @@ export function OrchivoxApp(props: OrchivoxAppProps) {
       node: (
         <Text key="mode" bold color={modePalette.primary}>
           [{modeInfo.label}]
-          <Text color={theme.muted}>{headerReasoning}</Text>
+          {headerReasoning ? (
+            <Text
+              color={reasoningEffortColor(reasoningEffort, theme)}
+              bold={reasoningEffort === "max" || reasoningEffort === "xhigh"}
+            >
+              {headerReasoning}
+            </Text>
+          ) : null}
         </Text>
       ),
     },
@@ -1304,6 +1319,8 @@ export function OrchivoxApp(props: OrchivoxAppProps) {
               answering={Boolean(streamingText)}
               startedAt={props.liveEntry?.startedAt}
               completedTools={completedTools}
+              completedToolCalls={completedCalls}
+              thinkingText={activeThinkingText}
               runningLabel={runningLabel}
               runningDetail={runningDetail}
               runningTools={runningCalls}

@@ -270,11 +270,28 @@ export type RolesConfig = z.infer<typeof RolesConfigSchema>;
 
 export const InboundServerConfigSchema = z.object({
   port: z.number().int().min(1).max(65535).default(8787),
+  hostname: z.string().min(1).default("127.0.0.1"),
   api_key: z.string().min(1).optional(),
   enable_openapi: z.boolean().default(true),
   enable_openclaude: z.boolean().default(false),
+  enable_a2a: z.boolean().default(true),
+  agent_name: z.string().min(1).optional(),
+  agent_description: z.string().min(1).optional(),
+  public_url: z.url().optional(),
 });
 export type InboundServerConfig = z.infer<typeof InboundServerConfigSchema>;
+
+export const RemoteAgentConfigSchema = z.object({
+  url: z.url(),
+  protocol: z.enum(["a2a", "orchivox", "openai"]).default("a2a"),
+  description: z.string().optional(),
+  api_key: z.string().min(1).optional(),
+  api_key_env: z.string().min(1).optional(),
+  headers: z.record(z.string(), z.string()).default({}),
+  timeout_ms: z.number().int().min(1000).max(600_000).default(120_000),
+  enabled: z.boolean().default(true),
+});
+export type RemoteAgentConfig = z.infer<typeof RemoteAgentConfigSchema>;
 
 export const LspServerConfigSchema = z.object({
   command: z.string().min(1),
@@ -752,6 +769,7 @@ export const AppConfigSchema = z.object({
     .default(AUTO_THEME)
     .transform((value) => value.trim().toLowerCase()),
   inbound_server: InboundServerConfigSchema.prefault({}),
+  remote_agents: z.record(z.string().min(1), RemoteAgentConfigSchema).default({}),
   lsp: z
     .object({
       servers: z.record(z.string().min(1), LspServerConfigSchema).default({}),

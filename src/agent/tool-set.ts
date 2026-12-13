@@ -40,6 +40,10 @@ export const PLAN_TOOL_NAMES: ReadonlySet<string> = new Set([
   "spawn_subagents",
   "task_list",
   "task_wait",
+  "agent_send_message",
+  "agent_read_messages",
+  "agent_ask_parent",
+  "remote_agent_list",
   "write_plan",
 ]);
 
@@ -81,6 +85,13 @@ export const BUILD_TOOL_NAMES: ReadonlySet<string> = new Set([
   "task_merge",
   "execute",
   "coordinate",
+  "agent_send_message",
+  "agent_read_messages",
+  "agent_ask_parent",
+  "remote_agent_list",
+  "remote_agent_call",
+  "remote_agent_status",
+  "remote_agent_message",
 ]);
 
 export interface ModeFilterTool {

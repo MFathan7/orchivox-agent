@@ -414,4 +414,4 @@ If installed through the standalone installer, remove its Orchivox PATH entry fr
 
 ## Status
 
-Orchivox is at version `1.3.0`.
+Orchivox is at version `1.4.0`.

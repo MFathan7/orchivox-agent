@@ -32,7 +32,46 @@ export const ORCHIVOX_BRAND_PALETTES = {
   dark: { C: "#38dcec", V: "#b77ff5", M: "#67ebc1" },
 } as const;
 
-export const MAX_REASONING_RED = { light: "#a62032", dark: "#ff6666" } as const;
+export const MAX_REASONING_RED = { light: "#b0102a", dark: "#ff5566" } as const;
+export const MAX_REASONING_EMBER = { light: "#6e0c1b", dark: "#8f182a" } as const;
+export const MAX_REASONING_FLASH = { light: "#ff1f42", dark: "#ffe8ec" } as const;
+
+export const REASONING_COLORS = {
+  dark: {
+    default: "#6cb6ff",
+    low: "#f2cc60",
+    medium: "#56d4dd",
+    high: "#56d364",
+    xhigh: "#ffa657",
+    max: "#ff5566",
+  },
+  light: {
+    default: "#0969da",
+    low: "#8a5a00",
+    medium: "#0b7285",
+    high: "#1a7f37",
+    xhigh: "#b34700",
+    max: "#b0102a",
+  },
+} as const;
+
+export function reasoningEffortColor(effort: string | undefined, theme: Theme): string {
+  const key = (effort ?? "default").trim().toLowerCase();
+  if (key === "off" || key === "none") return theme.muted;
+  const palette = REASONING_COLORS[theme.appearance];
+  if (key === "minimal") return palette.low;
+  if (
+    key === "default" ||
+    key === "low" ||
+    key === "medium" ||
+    key === "high" ||
+    key === "xhigh" ||
+    key === "max"
+  ) {
+    return palette[key];
+  }
+  return palette.medium;
+}
 
 export interface ThemeStatusPalette {
   success: string;

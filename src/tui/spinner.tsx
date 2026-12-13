@@ -3,11 +3,20 @@ import { Box, Text } from "ink";
 
 import { toolDisplay } from "../agent/tool-display";
 import type { ChatToolCallView } from "./app";
+import { buildActivityPhrases } from "./activity-label";
 import { fitSegments, formatElapsed } from "./format";
 import type { ActivityIndicator } from "./layout";
 import { fitDisplayText, singleLine } from "./text-wrap";
 import { useTheme } from "./theme";
-import { ActivityText, shimmerColor, useAnimationFrame, useElapsedSeconds, useMotion } from "./motion";
+import {
+  ActivityText,
+  SHIMMER_HALF_CYCLE_MS,
+  shimmerColor,
+  useAnimationFrame,
+  useElapsedSeconds,
+  useMotion,
+  useSteppedClockMs,
+} from "./motion";
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const PULSE_FRAMES = [
@@ -32,15 +41,19 @@ export function Spinner({
   active,
   color,
   bold = true,
+  frame,
 }: {
   active: boolean;
   color?: string;
   bold?: boolean;
+  frame?: number;
 }): React.ReactElement {
-  const frame = useSpinner(active);
+  const enabled = useMotion();
+  const autoFrame = useAnimationFrame(active && frame === undefined, SPINNER_FRAMES.length);
+  const glyph = active && enabled ? SPINNER_FRAMES[frame ?? autoFrame] : "●";
   return (
     <Text color={color} bold={bold}>
-      {frame}{" "}
+      {glyph}{" "}
     </Text>
   );
 }
@@ -50,15 +63,62 @@ export function PulsingDot({ text, color, bold }: { text: string; color: string;
   return <Text color={color} bold={bold}>{frame === 0 ? text : `·${text.slice(1)}`}</Text>;
 }
 
-function PulseStatus({ text }: { text: string }): React.ReactElement {
+function PulseStatus({
+  text,
+  phrases,
+  prefix = "",
+  detail,
+  width,
+}: {
+  text: string;
+  phrases?: readonly string[];
+  prefix?: string;
+  detail?: string;
+  width?: number;
+}): React.ReactElement {
   const theme = useTheme();
   const enabled = useMotion();
-  const index = useAnimationFrame(true, PULSE_FRAMES.length, 90);
+  const nowMs = useSteppedClockMs(true, 90);
+  const index = Math.floor(nowMs / 90) % PULSE_FRAMES.length;
   const frame = enabled ? PULSE_FRAMES[index] : PULSE_FRAMES[4];
+  const items = phrases && phrases.length > 0 ? phrases : [text];
+  const phraseIndex = enabled && items.length > 1 ? Math.floor(nowMs / SHIMMER_HALF_CYCLE_MS) % items.length : 0;
+  const current = items[phraseIndex] ?? text;
+  const labeled = `${prefix}${current}`;
+  const fullText = detail ? `${labeled} · ${detail}` : labeled;
+  const displayText = width === undefined ? fullText : fitDisplayText(fullText, width - 2);
   const color = shimmerColor(theme.muted, theme.accent, theme.background, frame.highlight);
   return <Text color={theme.muted} wrap="truncate">
     <Text color={color} bold>{frame.glyph} </Text>
-    {text}
+    {displayText}
+  </Text>;
+}
+
+function SpinnerStatus({
+  label,
+  phrases,
+  prefix = "",
+  active,
+  width,
+}: {
+  label: string;
+  phrases?: readonly string[];
+  prefix?: string;
+  active: boolean;
+  width?: number;
+}): React.ReactElement {
+  const theme = useTheme();
+  const enabled = useMotion();
+  const nowMs = useSteppedClockMs(active, 100);
+  const spinnerFrame = Math.floor(nowMs / 100) % SPINNER_FRAMES.length;
+  const items = phrases && phrases.length > 0 ? phrases : [label];
+  const phraseIndex = active && enabled && items.length > 1
+    ? Math.floor(nowMs / SHIMMER_HALF_CYCLE_MS) % items.length
+    : 0;
+  const current = `${prefix}${items[phraseIndex] ?? label}`;
+  return <Text color={theme.muted} wrap="truncate">
+    <Spinner active={active} color={theme.accent} frame={spinnerFrame} />
+    {width === undefined ? current : fitDisplayText(current, width - 2)}
   </Text>;
 }
 
@@ -68,6 +128,8 @@ export interface LiveStatusProps {
   answering: boolean;
   startedAt?: number;
   completedTools: number;
+  completedToolCalls?: readonly ChatToolCallView[];
+  thinkingText?: string;
   runningLabel?: string;
   runningDetail?: string;
   runningTools?: readonly ChatToolCallView[];
@@ -147,6 +209,9 @@ function WorkStatus({
 export function LiveStatus({
   active,
   answering,
+  completedTools,
+  completedToolCalls,
+  thinkingText,
   runningLabel,
   runningDetail,
   runningTools,
@@ -158,27 +223,35 @@ export function LiveStatus({
 }: LiveStatusProps): React.ReactElement | null {
   const theme = useTheme();
   if (!active) return null;
-  const activity = runningLabel || (answering ? "Answering" : "Thinking");
+  const lastCompleted = completedToolCalls?.at(-1);
+  const lastToolTarget = lastCompleted?.filePath ?? lastCompleted?.detail ?? lastCompleted?.command;
+  const phrases = runningLabel
+    ? [runningLabel]
+    : buildActivityPhrases({
+        answering,
+        thinkingText,
+        lastToolName: lastCompleted?.name,
+        lastToolTarget,
+        completedTools,
+      });
+  const baseLabel = phrases[0] ?? (answering ? "Answering" : "Thinking");
   const showOwner = agentCounts && agentCounts.active + agentCounts.failed > 0;
+  const prefix = showOwner ? "Main · " : "";
   if (indicator === "work") {
     const phase = answering && !runningLabel ? "Answering" : "Working";
-    return <WorkStatus title={showOwner ? `Main · ${phase}` : phase} startedAt={startedAt}
+    return <WorkStatus title={`${prefix}${phase}`} startedAt={startedAt}
       runningLabel={runningLabel} runningTools={runningTools} canInterrupt={canInterrupt} width={width} />;
   }
-  const label = showOwner ? `Main · ${activity}` : activity;
+  const label = `${prefix}${baseLabel}`;
+  const cleanDetail = runningDetail ? singleLine(runningDetail) : undefined;
   if (indicator === "pulse" && (width === undefined || width > 2)) {
-    const detail = runningDetail && singleLine(runningDetail);
-    const text = detail ? `${label} · ${detail}` : label;
-    return <PulseStatus text={width === undefined ? text : fitDisplayText(text, width - 2)} />;
+    return <PulseStatus text={baseLabel} phrases={phrases} prefix={prefix} detail={cleanDetail} width={width} />;
   }
   if (indicator === "spinner" && (width === undefined || width > 2)) {
-    return <Text color={theme.muted} wrap="truncate">
-      <Spinner active color={theme.accent} />
-      {width === undefined ? label : fitDisplayText(label, width - 2)}
-    </Text>;
+    return <SpinnerStatus label={baseLabel} phrases={phrases} prefix={prefix} active={active} width={width} />;
   }
   if (indicator !== "shimmer") {
     return <Text color={theme.badge.running} wrap="truncate">{width === undefined ? label : fitDisplayText(label, width)}</Text>;
   }
-  return <ActivityText text={width === undefined ? label : fitDisplayText(label, width)} active={active} />;
+  return <ActivityText text={baseLabel} phrases={phrases} prefix={prefix} maxWidth={width} active={active} />;
 }

@@ -266,6 +266,8 @@ export class SubagentManager {
     skills?: string[];
     /** Session to bill for this worker. Defaults to the active turn session. */
     parentSessionId?: string;
+    /** Optional history seeded when continuing a previous worker turn. */
+    initialMessages?: Message[];
     /** Parent turn signal; aborting it stops this worker too. */
     signal?: AbortSignal;
     onComplete?: (worker: SubagentWorkerState) => void;

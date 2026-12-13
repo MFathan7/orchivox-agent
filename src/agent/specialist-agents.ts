@@ -368,7 +368,13 @@ export class SpecialistAgentRegistry {
     readOnlyToolNames?: ReadonlySet<string>,
   ): ToolDefinition[] {
     let filtered = tools;
-    const alwaysAllowed = new Set(["skill", "skill_list"]);
+    const alwaysAllowed = new Set([
+      "skill",
+      "skill_list",
+      "agent_send_message",
+      "agent_read_messages",
+      "agent_ask_parent",
+    ]);
 
     if (agent.allowedTools && agent.allowedTools.length > 0) {
       const allowedSet = new Set([...agent.allowedTools, ...alwaysAllowed]);

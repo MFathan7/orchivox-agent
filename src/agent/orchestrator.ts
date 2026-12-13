@@ -1,10 +1,13 @@
 import { resultBlock, toolContentText, toolEventStatus, toolResultText, ToolResultError } from "../tools/result";
 import type {
+  AgentProfile,
   AgentRunRequest,
   AgentRunResult,
+  AgentSkillCard,
   AgentTask,
+  AgentTaskEvent,
+  AgentTaskMessage,
   AgentTaskRequest,
-  AgentProfile,
   IAgentRunner,
 } from "../api/server";
 import { DEFAULT_WORKER_STEPS, type AppConfig, type CompactionConfig, type WebFetchConfig, type WebSearchConfig } from "../config/loader";
@@ -16,6 +19,8 @@ import { registerAstTools } from "../ide/ast-compress";
 import { registerCodeIntelTools } from "../ide/code-intel";
 import type { LSPClient } from "../ide/lsp-client";
 import { HindsightMemory, estimateMessageTokens } from "../memory/hindsight";
+import { AgentMessageBus, type AgentBusMessage } from "./agent-bus";
+import { RemoteAgentClient } from "./remote-agents";
 import { BtwService, type BtwInput, type BtwTurn } from "./btw";
 import type { MemoryDatabase } from "../memory/sqlite";
 import type { RulesLoader } from "../memory/rules-loader";
@@ -146,6 +151,7 @@ import { skillAvailabilityHint, SKILL_OUTPUT_CORRECTION } from "./prompt";
 import { completeSkillOutput, recordSkillEvidence, skillSourceKey, visibleSkillLoads, type SkillLoad } from "./skill-state";
 import {
   formatSubagentResult,
+  sanitizeResumedHistory,
   SubagentManager,
   SubagentTokenBudgetError,
   SubagentTurnLimitError,
@@ -435,6 +441,8 @@ export class AgentOrchestrator implements IAgentRunner {
   readonly bgProcesses: BackgroundProcessManager;
   readonly skills: SkillRegistry;
   readonly tasks: TaskBoard;
+  readonly agentBus: AgentMessageBus;
+  readonly remoteAgents: RemoteAgentClient;
   readonly coordinator: Coordinator;
 
   private readonly router: ProviderRouter;
@@ -470,9 +478,15 @@ export class AgentOrchestrator implements IAgentRunner {
   private globalRules = "";
   private projectContext: ProjectContext | undefined;
   private readonly taskRequests = new Map<string, AgentTaskRequest>();
+  private readonly taskMessages = new Map<string, AgentTaskMessage[]>();
+  private readonly taskActiveWorker = new Map<string, string>();
+  private readonly workerToLogicalTask = new Map<string, string>();
+  private readonly taskEventListeners = new Map<string, Set<(event: AgentTaskEvent) => void>>();
+  private taskMessageCounter = 0;
   private readonly pendingDiagnostics = new Map<string, string>();
   private readonly pendingSubagentResults = new Map<string, Message[]>();
   private readonly activeRuns = new Set<string>();
+  private readonly activeSessionRuns = new Map<string, Set<string>>();
   private readonly deliveredSubagentResults = new Set<string>();
   private readonly subagentResultListeners = new Set<
     (worker: SubagentWorkerState, text: string, message?: Message) => void
@@ -617,6 +631,30 @@ export class AgentOrchestrator implements IAgentRunner {
         }
       },
     });
+    this.agentBus = new AgentMessageBus({
+      listSessionWorkers: (sessionId) =>
+        this.subagents
+          .listWorkers()
+          .filter((worker) => (worker.parentSessionId ?? "default") === sessionId)
+          .map((worker) => ({
+            id: worker.id,
+            status: worker.status,
+            agent: worker.agent,
+            description: worker.description,
+          })),
+      steerWorker: (workerId, instruction) => {
+        const worker = this.subagents.getWorker(workerId);
+        if (
+          !worker ||
+          (worker.status !== "running" && worker.status !== "queued" && worker.status !== "preparing")
+        ) {
+          return false;
+        }
+        this.subagents.steer(workerId, instruction);
+        return true;
+      },
+      onParentMessage: (busMsg) => this.handleParentBusMessage(busMsg),
+    });
     this.tasks = new TaskBoard({
       spawner: (input) => this.spawnTaskWorker(input),
       canceller: (workerId) => {
@@ -628,6 +666,7 @@ export class AgentOrchestrator implements IAgentRunner {
       maxConcurrent: options.config?.orchestration?.max_concurrent_workers ?? 4,
       maxTasks: options.config?.limits?.max_workers_per_turn ?? 10,
       subagents: this.subagents,
+      agentBus: this.agentBus,
       store: options.database,
     });
     this.coordinator = new Coordinator({
@@ -647,6 +686,9 @@ export class AgentOrchestrator implements IAgentRunner {
     this.debugger = new DebugTools(this.config?.debug);
     this.remote = new RemoteTools(this.config?.remote);
     this.desktop = new DesktopTools(this.config?.desktop);
+    this.remoteAgents = new RemoteAgentClient(this.config?.remote_agents ?? {});
+    this.subagents.onActivity((worker) => this.handleTaskWorkerActivity(worker));
+    this.subagents.onSettled((worker) => this.handleTaskWorkerSettled(worker));
     this.registerDefaultTools();
   }
 
@@ -1027,22 +1069,142 @@ export class AgentOrchestrator implements IAgentRunner {
   }
 
   async startTask(request: AgentTaskRequest): Promise<AgentTask> {
+    const mode = PROFILE_MODES[request.profile ?? "orchivox-main"];
+    const writeIsolation = mode === "plan" ? false : request.write_isolation;
     const worker = this.subagents.spawnOne({
       task: request.task,
-      writeIsolation: true,
-      onComplete: (state) => {
-        if (!request.webhook_url) return;
-        void this.postWebhook(request.webhook_url, state, request);
-      },
+      agent: request.agent,
+      mode,
+      writeIsolation,
     });
-    this.taskRequests.set(worker.id, request);
-    return this.toAgentTask(worker, request);
+    const logicalId = worker.id;
+    this.taskRequests.set(logicalId, request);
+    this.taskMessages.set(logicalId, [
+      {
+        id: this.nextTaskMessageId(),
+        role: "user",
+        text: request.task,
+        created_at: worker.createdAt,
+      },
+    ]);
+    this.taskActiveWorker.set(logicalId, worker.id);
+    this.workerToLogicalTask.set(worker.id, logicalId);
+    return this.toAgentTask(worker, request, logicalId);
   }
 
   async getTask(id: string): Promise<AgentTask | undefined> {
-    const worker = this.subagents.getWorker(id);
+    const workerId = this.taskActiveWorker.get(id) ?? id;
+    const worker = this.subagents.getWorker(workerId);
     if (!worker) return undefined;
-    return this.toAgentTask(worker, this.taskRequests.get(id));
+    return this.toAgentTask(worker, this.taskRequests.get(id), id);
+  }
+
+  async listTasks(): Promise<AgentTask[]> {
+    const tasks: AgentTask[] = [];
+    for (const [logicalId, request] of this.taskRequests) {
+      const workerId = this.taskActiveWorker.get(logicalId) ?? logicalId;
+      const worker = this.subagents.getWorker(workerId);
+      if (worker) tasks.push(this.toAgentTask(worker, request, logicalId));
+    }
+    return tasks.sort((left, right) => left.created_at - right.created_at);
+  }
+
+  async sendTaskMessage(id: string, message: string): Promise<AgentTask | undefined> {
+    const request = this.taskRequests.get(id);
+    const workerId = this.taskActiveWorker.get(id) ?? id;
+    const worker = this.subagents.getWorker(workerId);
+    if (!worker && !request) return undefined;
+
+    const historyList = this.taskMessages.get(id) ?? [];
+    const userMsg: AgentTaskMessage = {
+      id: this.nextTaskMessageId(),
+      role: "user",
+      text: message,
+      created_at: Date.now(),
+    };
+    historyList.push(userMsg);
+    this.taskMessages.set(id, historyList);
+
+    if (worker && (worker.status === "queued" || worker.status === "preparing" || worker.status === "running")) {
+      this.subagents.steer(worker.id, message);
+      this.emitTaskEvent(id, {
+        type: "message",
+        task_id: id,
+        status: worker.status,
+        message: userMsg,
+        timestamp: Date.now(),
+      });
+      return this.toAgentTask(worker, request, id);
+    }
+
+    const mode = worker?.mode ?? (request ? PROFILE_MODES[request.profile ?? "orchivox-main"] : "build");
+    const writeIsolation = mode === "plan" ? false : request?.write_isolation;
+    const hasHistory = Boolean(worker?.history && worker.history.length > 0);
+    const initialMessages = hasHistory ? sanitizeResumedHistory(worker!.history!) : undefined;
+    const nextTaskText = hasHistory
+      ? message
+      : `Previous task output:\n${worker?.result?.output ?? worker?.error?.message ?? "(no output)"}\n\nFollow-up message:\n${message}`;
+
+    const nextWorker = this.subagents.spawnOne({
+      agent: request?.agent ?? worker?.agent,
+      mode,
+      provider: worker?.provider,
+      model: worker?.model,
+      roleModel: worker?.roleModel,
+      writeIsolation,
+      initialMessages,
+      task: nextTaskText,
+    });
+    this.taskActiveWorker.set(id, nextWorker.id);
+    this.workerToLogicalTask.set(nextWorker.id, id);
+
+    const updated = this.toAgentTask(nextWorker, request, id);
+    this.emitTaskEvent(id, {
+      type: "message",
+      task_id: id,
+      status: nextWorker.status,
+      message: userMsg,
+      task: updated,
+      timestamp: Date.now(),
+    });
+    this.emitTaskEvent(id, {
+      type: "status",
+      task_id: id,
+      status: nextWorker.status,
+      task: updated,
+      timestamp: Date.now(),
+    });
+    return updated;
+  }
+
+  async cancelTask(id: string): Promise<AgentTask | undefined> {
+    const workerId = this.taskActiveWorker.get(id) ?? id;
+    const worker = this.subagents.getWorker(workerId);
+    if (!worker) return undefined;
+    await this.stopWorker(worker.id);
+    return this.toAgentTask(worker, this.taskRequests.get(id), id);
+  }
+
+  subscribeTaskEvents(id: string, listener: (event: AgentTaskEvent) => void): () => void {
+    const listeners = this.taskEventListeners.get(id) ?? new Set<(event: AgentTaskEvent) => void>();
+    listeners.add(listener);
+    this.taskEventListeners.set(id, listeners);
+    return () => {
+      const current = this.taskEventListeners.get(id);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) this.taskEventListeners.delete(id);
+    };
+  }
+
+  async listAgentSkills(): Promise<AgentSkillCard[]> {
+    const specialists = await this.specialistAgents.listAgents();
+    return specialists.map((profile) => ({
+      id: `agent:${profile.name}`,
+      name: `@${profile.name}`,
+      description: profile.description,
+      tags: [profile.readOnly ? "read-only" : "read-write", profile.source ?? "builtin"],
+    }));
   }
 
   /**
@@ -1160,6 +1322,8 @@ export class AgentOrchestrator implements IAgentRunner {
     this.subagents.registerTools(this.registry);
     this.skills.registerTools(this.registry);
     this.tasks.registerTools(this.registry);
+    this.agentBus.registerTools(this.registry);
+    this.remoteAgents.registerTools(this.registry);
     this.registry.register(
       createCoordinateTool({
         coordinator: this.coordinator,
@@ -1213,7 +1377,11 @@ export class AgentOrchestrator implements IAgentRunner {
       ? setTimeout(() => deadline.abort(new TurnTimeLimitError("Turn time limit reached")), seconds * 1000)
       : undefined;
     const runSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+    const sessionKey = sessionId ?? "default";
     this.activeRuns.add(runId);
+    const sessionRuns = this.activeSessionRuns.get(sessionKey) ?? new Set<string>();
+    sessionRuns.add(runId);
+    this.activeSessionRuns.set(sessionKey, sessionRuns);
     try {
       return await runWithTurnContext({ mode, sessionId, runId, workspaceRoot: this.root, replyChanges }, () =>
         this.executeInner(request, runSignal, sink, mode),
@@ -1221,6 +1389,11 @@ export class AgentOrchestrator implements IAgentRunner {
     } finally {
       if (timer) clearTimeout(timer);
       this.activeRuns.delete(runId);
+      const activeSet = this.activeSessionRuns.get(sessionKey);
+      if (activeSet) {
+        activeSet.delete(runId);
+        if (activeSet.size === 0) this.activeSessionRuns.delete(sessionKey);
+      }
       this.pendingSubagentResults.delete(runId);
     }
   }
@@ -4133,7 +4306,48 @@ export class AgentOrchestrator implements IAgentRunner {
     return combined.filter((tool) => this.toolVisible(tool.name, mode));
   }
 
+  private handleParentBusMessage(busMessage: AgentBusMessage): void {
+    const header =
+      busMessage.kind === "question"
+        ? `# Worker question from ${busMessage.from} (question_id=${busMessage.id})`
+        : `# Message from worker ${busMessage.from} (message_id=${busMessage.id}, kind=${busMessage.kind}, to=${busMessage.to})`;
+    const footer =
+      busMessage.kind === "question"
+        ? `Reply with agent_send_message(to="${busMessage.from}", reply_to="${busMessage.id}", message="...")`
+        : undefined;
+    const text = [header, busMessage.body, footer].filter(Boolean).join("\n");
+    const message: Message = {
+      id: `agent-bus-${busMessage.id}`,
+      role: "user",
+      content: [{ type: "text", text }],
+      created_at: busMessage.createdAt,
+      metadata: {
+        synthetic: true,
+        agent_bus_message: busMessage.id,
+        from: busMessage.from,
+        kind: busMessage.kind,
+      },
+    };
+    if (busMessage.sessionId !== "default") {
+      try {
+        this.database.saveMessage(busMessage.sessionId, message);
+      } catch {
+        // Best-effort persistence; bus message remains queued for active runs.
+      }
+    }
+    const runs = this.activeSessionRuns.get(busMessage.sessionId);
+    if (runs) {
+      for (const runId of runs) {
+        if (!this.activeRuns.has(runId)) continue;
+        const pending = this.pendingSubagentResults.get(runId) ?? [];
+        pending.push(message);
+        this.pendingSubagentResults.set(runId, pending);
+      }
+    }
+  }
+
   private toolVisible(name: string, mode: AgentMode): boolean {
+    if (name === "agent_ask_parent") return false;
     if (this.registry.get(name)?.enabled?.() === false) return false;
     if (name !== "coordinate") return true;
     const policy = this.config?.orchestration?.auto_delegate ?? "off";
@@ -4173,9 +4387,91 @@ export class AgentOrchestrator implements IAgentRunner {
     }
   }
 
-  private toAgentTask(worker: SubagentWorkerState, request?: AgentTaskRequest): AgentTask {
+  private nextTaskMessageId(): string {
+    this.taskMessageCounter += 1;
+    return `tm-${this.taskMessageCounter}-${Date.now().toString(36)}`;
+  }
+
+  private isTerminalWorkerStatus(status: SubagentWorkerState["status"]): boolean {
+    return status === "completed" || status === "failed" || status === "aborted" || status === "timed_out";
+  }
+
+  private emitTaskEvent(taskId: string, event: AgentTaskEvent): void {
+    const listeners = this.taskEventListeners.get(taskId);
+    if (!listeners) return;
+    for (const listener of listeners) {
+      try {
+        listener(event);
+      } catch {
+        // External stream listeners must not disrupt worker execution.
+      }
+    }
+  }
+
+  private handleTaskWorkerActivity(worker: SubagentWorkerState): void {
+    const logicalId = this.workerToLogicalTask.get(worker.id);
+    if (!logicalId || this.taskActiveWorker.get(logicalId) !== worker.id) return;
+    if (this.isTerminalWorkerStatus(worker.status)) return;
+    this.emitTaskEvent(logicalId, {
+      type: worker.phase ? "progress" : "status",
+      task_id: logicalId,
+      status: worker.status,
+      ...(worker.phase ? { phase: worker.phase } : {}),
+      timestamp: Date.now(),
+    });
+  }
+
+  private handleTaskWorkerSettled(worker: SubagentWorkerState): void {
+    const logicalId = this.workerToLogicalTask.get(worker.id);
+    if (!logicalId || this.taskActiveWorker.get(logicalId) !== worker.id) return;
+    const request = this.taskRequests.get(logicalId);
+    const replyText = worker.result?.output ?? worker.error?.message ?? "";
+    let agentMessage: AgentTaskMessage | undefined;
+    if (replyText.trim().length > 0) {
+      agentMessage = {
+        id: this.nextTaskMessageId(),
+        role: "agent",
+        text: replyText,
+        created_at: Date.now(),
+      };
+      const historyList = this.taskMessages.get(logicalId) ?? [];
+      historyList.push(agentMessage);
+      this.taskMessages.set(logicalId, historyList);
+    }
+    const task = this.toAgentTask(worker, request, logicalId);
+    if (agentMessage) {
+      this.emitTaskEvent(logicalId, {
+        type: "message",
+        task_id: logicalId,
+        status: worker.status,
+        message: agentMessage,
+        task,
+        timestamp: Date.now(),
+      });
+    }
+    const terminalType: AgentTaskEvent["type"] =
+      worker.status === "completed" ? "completed" : worker.status === "aborted" ? "aborted" : "failed";
+    this.emitTaskEvent(logicalId, {
+      type: terminalType,
+      task_id: logicalId,
+      status: worker.status,
+      task,
+      ...(agentMessage ? { message: agentMessage } : {}),
+      timestamp: Date.now(),
+    });
+    if (request?.webhook_url) {
+      void this.postWebhook(request.webhook_url, task);
+    }
+  }
+
+  private toAgentTask(
+    worker: SubagentWorkerState,
+    request?: AgentTaskRequest,
+    logicalId = worker.id,
+  ): AgentTask {
+    const messages = this.taskMessages.get(logicalId);
     return {
-      id: worker.id,
+      id: logicalId,
       task: request?.task ?? worker.task,
       profile: request?.profile ?? "orchivox-main",
       webhook_url: request?.webhook_url,
@@ -4183,15 +4479,16 @@ export class AgentOrchestrator implements IAgentRunner {
       created_at: worker.createdAt,
       updated_at: worker.updatedAt,
       result: worker.result,
+      ...(messages ? { messages: messages.map((entry) => ({ ...entry })) } : {}),
     };
   }
 
-  private async postWebhook(url: string, worker: SubagentWorkerState, request: AgentTaskRequest): Promise<void> {
+  private async postWebhook(url: string, task: AgentTask): Promise<void> {
     try {
       await fetch(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(this.toAgentTask(worker, request)),
+        body: JSON.stringify(task),
       });
     } catch {
       // webhook delivery is best effort and never fails the task

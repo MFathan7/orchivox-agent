@@ -14,6 +14,9 @@ export const SKILL_ALWAYS_ALLOWED_TOOLS = [
   "grep_search",
   "json_query",
   "diagnostics_check",
+  "agent_send_message",
+  "agent_read_messages",
+  "agent_ask_parent",
 ] as const;
 
 export class SkillToolPolicy {

@@ -12,7 +12,9 @@ import {
   ToolDefinitionSchema,
   UsageSchema,
   type StreamEvent,
+  type SubagentState,
 } from "../types/schema";
+import { registerA2ARoutes } from "./a2a-routes";
 import { registerAnthropicRoutes } from "./anthropic-routes";
 import { registerOpenAIRoutes } from "./openai-routes";
 import { registerSpecAndTaskRoutes } from "./openapi-spec";
@@ -53,9 +55,24 @@ export const AgentRunResultSchema = z.object({
 });
 export type AgentRunResult = z.infer<typeof AgentRunResultSchema>;
 
+export const AgentTaskMessageSchema = z.object({
+  id: z.string().min(1),
+  role: z.enum(["user", "agent"]),
+  text: z.string(),
+  created_at: z.number().int().nonnegative(),
+});
+export type AgentTaskMessage = z.infer<typeof AgentTaskMessageSchema>;
+
+export const AgentTaskMessageRequestSchema = z.object({
+  message: z.string().min(1),
+});
+export type AgentTaskMessageRequest = z.infer<typeof AgentTaskMessageRequestSchema>;
+
 export const AgentTaskRequestSchema = z.object({
   task: z.string().min(1),
   profile: AgentProfileSchema.default("orchivox-main"),
+  agent: z.string().min(1).optional(),
+  write_isolation: z.boolean().optional(),
   webhook_url: z.url().optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
 });
@@ -70,8 +87,26 @@ export const AgentTaskSchema = z.object({
   created_at: z.number().int().nonnegative(),
   updated_at: z.number().int().nonnegative(),
   result: SubagentResultSchema.optional(),
+  messages: z.array(AgentTaskMessageSchema).optional(),
 });
 export type AgentTask = z.infer<typeof AgentTaskSchema>;
+
+export interface AgentTaskEvent {
+  type: "status" | "progress" | "message" | "completed" | "failed" | "aborted";
+  task_id: string;
+  status: SubagentState;
+  phase?: string;
+  message?: AgentTaskMessage;
+  task?: AgentTask;
+  timestamp: number;
+}
+
+export interface AgentSkillCard {
+  id: string;
+  name: string;
+  description: string;
+  tags?: string[];
+}
 
 export interface IAgentRunner {
   /** Runs one complete turn and returns the final assistant message. */
@@ -82,12 +117,26 @@ export interface IAgentRunner {
   startTask(request: AgentTaskRequest): Promise<AgentTask>;
   /** Returns the current task record, or undefined when the id is unknown. */
   getTask(id: string): Promise<AgentTask | undefined>;
+  /** Returns known tasks managed by the runner. */
+  listTasks?(): Promise<AgentTask[]>;
+  /** Sends a follow-up or steering message to an existing task. */
+  sendTaskMessage?(id: string, message: string): Promise<AgentTask | undefined>;
+  /** Cancels an active task and returns its updated record. */
+  cancelTask?(id: string): Promise<AgentTask | undefined>;
+  /** Subscribes to live status, progress, and message events for a task. */
+  subscribeTaskEvents?(id: string, listener: (event: AgentTaskEvent) => void): () => void;
+  /** Lists agent skills advertised on the A2A Agent Card. */
+  listAgentSkills?(): Promise<AgentSkillCard[]>;
 }
 
 export interface AgentGatewayServerOptions {
   runner: IAgentRunner;
   apiKey?: string;
   corsOrigins?: string[];
+  enableA2A?: boolean;
+  agentName?: string;
+  agentDescription?: string;
+  publicUrl?: string;
 }
 
 export class AgentGatewayServer {
@@ -121,7 +170,12 @@ export class AgentGatewayServer {
       }),
     );
     app.use("*", logger());
-    if (options.apiKey) app.use("/v1/*", bearerOrApiKeyAuth(options.apiKey));
+    if (options.apiKey) {
+      const auth = bearerOrApiKeyAuth(options.apiKey);
+      app.use("/v1/*", auth);
+      app.use("/a2a", auth);
+      app.use("/a2a/*", auth);
+    }
 
     app.onError((error, c) => {
       return c.json(
@@ -138,6 +192,14 @@ export class AgentGatewayServer {
     registerSpecAndTaskRoutes(app, options.runner);
     registerOpenAIRoutes(app, options.runner);
     registerAnthropicRoutes(app, options.runner);
+    if (options.enableA2A !== false) {
+      registerA2ARoutes(app, {
+        runner: options.runner,
+        agentName: options.agentName,
+        agentDescription: options.agentDescription,
+        publicUrl: options.publicUrl,
+      });
+    }
 
     this.app = app;
   }

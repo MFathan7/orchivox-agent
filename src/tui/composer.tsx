@@ -16,7 +16,13 @@ import {
 import { continueList, displayListLine } from "./list-format";
 import { blendColor, useReasoningSweep } from "./motion";
 import { collapsePastedText, expandPastedText, pastedPlaceholderAfter, pastedPlaceholderBefore, type PastedEntry } from "./paste";
-import { MAX_REASONING_RED, useActiveTheme, type Theme } from "./theme";
+import {
+  MAX_REASONING_EMBER,
+  MAX_REASONING_FLASH,
+  MAX_REASONING_RED,
+  useActiveTheme,
+  type Theme,
+} from "./theme";
 import { isInputDebugEnabled, writeInputDebug } from "./input-debug";
 import { subscribeRawInput } from "./key-normalize";
 import { isMouseSequence } from "./mouse";
@@ -151,52 +157,192 @@ export interface PromptComposerProps {
   onScrollToBottom?: () => void;
 }
 
-function ComposerRule({ width, color, highlight, progress, labelBackground, left = "", right = "" }: {
+interface RuleCell {
+  glyph: string;
+  fg: string;
+  bold: boolean;
+}
+
+function ComposerRule({
+  width,
+  color,
+  highlight,
+  ember,
+  flash,
+  progress,
+  labelBackground,
+  left = "",
+  right = "",
+}: {
   width: number;
   color: string;
   highlight: string;
+  ember?: string;
+  flash?: string;
   progress?: number;
   labelBackground?: string;
   left?: string;
   right?: string;
 }) {
   const cells = Math.max(0, width - left.length - right.length);
-  if (progress === undefined) return <Text color={color} wrap="truncate">{left}{"─".repeat(cells)}{right}</Text>;
+  if (progress === undefined || cells === 0) {
+    return <Text color={color} wrap="truncate">{left}{"─".repeat(cells)}{right}</Text>;
+  }
 
-  const band = Math.min(cells, Math.max(4, Math.round(cells / 4)));
-  const head = Math.round(progress * (cells + band - 2)) + 1;
-  const start = Math.max(0, head - band);
-  const end = Math.min(cells, head);
-  const letters = new Map<number, { glyph: string; color: string }>();
-  const boundaries = new Set([0, start, end, cells]);
-  if (labelBackground && cells >= 3) {
-    const center = Math.floor((cells - 1) / 2);
-    const distance = Math.max(0, 1 - progress / 0.5) ** 2;
-    const fadeOut = (1 - progress) / 0.25;
-    const outerOpacity = Math.min(1, progress / 0.2, fadeOut);
-    const centerOpacity = Math.min(1, (progress - 0.12) / 0.21, fadeOut);
-    const positions = [
-      { glyph: "M", column: center - 1 - Math.round((center - 1) * distance), opacity: outerOpacity },
-      { glyph: "A", column: center, opacity: centerOpacity },
-      { glyph: "X", column: center + 1 + Math.round((cells - center - 2) * distance), opacity: outerOpacity },
-    ];
-    for (const { glyph, column, opacity } of positions) {
-      if (opacity <= 0) continue;
-      letters.set(column, { glyph, color: blendColor(labelBackground, highlight, opacity) });
-      boundaries.add(column);
-      boundaries.add(column + 1);
+  const resolvedEmber = ember ?? highlight;
+  const resolvedFlash = flash ?? highlight;
+  const center = Math.floor((cells - 1) / 2);
+  const grid: RuleCell[] = Array.from({ length: cells }, () => ({ glyph: "─", fg: color, bold: false }));
+  const setCell = (col: number, glyph: string, fg: string, bold = false) => {
+    if (col < 0 || col >= cells) return;
+    grid[col] = { glyph, fg, bold };
+  };
+
+  if (progress < 0.42) {
+    if (progress === 0) {
+      const edgeWidth = cells >= 8 ? Math.max(1, Math.round(cells / 16)) : 1;
+      for (let i = 0; i < edgeWidth; i += 1) {
+        setCell(i, "━", highlight, true);
+        setCell(cells - 1 - i, "━", highlight, true);
+      }
+    } else {
+      const t = progress / 0.42;
+      const distFactor = (1 - t) ** 2;
+      const leftCol = labelBackground && cells >= 3
+        ? Math.max(0, center - 1 - Math.round((center - 1) * distFactor))
+        : Math.min(center, Math.round((1 - distFactor) * center));
+      const rightCol = labelBackground && cells >= 3
+        ? Math.min(cells - 1, center + 1 + Math.round((cells - center - 2) * distFactor))
+        : Math.max(center, cells - 1 - Math.round((1 - distFactor) * (cells - 1 - center)));
+      const trailSpan = Math.max(4, Math.min(cells, Math.round(cells / 4)));
+
+      for (let d = 0; d <= trailSpan; d += 1) {
+        const lCol = leftCol - d;
+        const rCol = rightCol + d;
+        let glyph = "━";
+        let fg = highlight;
+        let bold = false;
+        if (d === 0 || d === 1) {
+          glyph = d === 0 && !labelBackground ? "█" : d === 1 ? "█" : "━";
+          fg = highlight;
+          bold = true;
+        } else if (d === 2) {
+          glyph = "▓";
+          fg = highlight;
+          bold = false;
+        } else if (d === 3) {
+          glyph = "▒";
+          fg = blendColor(resolvedEmber, highlight, 0.55);
+        } else {
+          const fade = Math.max(0.2, 1 - (d - 3) / Math.max(1, trailSpan - 3));
+          fg = blendColor(color, resolvedEmber, fade);
+        }
+        setCell(lCol, glyph, fg, bold);
+        setCell(rCol, glyph, fg, bold);
+      }
+
+      if (labelBackground && cells >= 3) {
+        const outerOpacity = Math.min(1, progress / 0.16);
+        const centerOpacity = Math.min(1, Math.max(0, (progress - 0.10) / 0.24));
+        if (outerOpacity > 0) {
+          const edgeColor = blendColor(labelBackground, highlight, outerOpacity);
+          setCell(leftCol, "M", edgeColor, true);
+          setCell(rightCol, "X", edgeColor, true);
+        }
+        if (centerOpacity > 0) {
+          setCell(center, "A", blendColor(labelBackground, highlight, centerOpacity), true);
+        }
+      }
+    }
+  } else if (progress < 0.72) {
+    const shockT = (progress - 0.42) / 0.30;
+    const shockE = 1 - (1 - shockT) ** 2.2;
+    const maxRadius = Math.max(center, cells - 1 - center);
+    const waveStart = labelBackground && cells >= 9 ? 3 : 2;
+    const radius = Math.max(waveStart, Math.round(waveStart + shockE * Math.max(0, maxRadius - waveStart)));
+    const aftershock = Math.abs(Math.sin(shockT * Math.PI * 1.5));
+    const wakeColor = blendColor(resolvedEmber, highlight, 0.35 + 0.45 * aftershock);
+    const flashMix = progress < 0.50 ? Math.max(0, 1 - (progress - 0.42) / 0.08) : 0;
+    const frontFlash = blendColor(highlight, resolvedFlash, Math.max(0, 1 - shockT * 1.4));
+
+    for (let d = waveStart; d <= radius; d += 1) {
+      let glyph = "━";
+      let fg = wakeColor;
+      let bold = aftershock > 0.65;
+      if (d === radius) {
+        glyph = "█";
+        fg = frontFlash;
+        bold = true;
+      } else if (d === radius - 1) {
+        glyph = "▓";
+        fg = highlight;
+        bold = true;
+      } else if (d === radius - 2) {
+        glyph = "▒";
+        fg = blendColor(resolvedEmber, highlight, 0.55);
+        bold = false;
+      }
+      setCell(center - d, glyph, fg, bold);
+      setCell(center + d, glyph, fg, bold);
+    }
+
+    const coreColor = flashMix > 0 ? blendColor(highlight, resolvedFlash, flashMix) : highlight;
+    if (labelBackground && cells >= 3) {
+      if (cells >= 9) {
+        setCell(center - 2, "┫", highlight, true);
+        setCell(center + 2, "┣", highlight, true);
+      }
+      setCell(center - 1, "M", coreColor, true);
+      setCell(center, "A", coreColor, true);
+      setCell(center + 1, "X", coreColor, true);
+    } else {
+      setCell(center, "█", coreColor, true);
+      if (cells >= 5) {
+        setCell(center - 1, "▓", highlight, true);
+        setCell(center + 1, "▓", highlight, true);
+      }
+    }
+  } else {
+    const coolT = Math.max(0, Math.min(1, (progress - 0.72) / 0.28));
+    const emberMix = Math.max(0, 1 - coolT);
+    const halfSpan = Math.max(2, Math.round(emberMix * Math.max(2, center - 2)));
+    const railGlow = blendColor(color, resolvedEmber, emberMix);
+    for (let col = Math.max(0, center - halfSpan); col <= Math.min(cells - 1, center + halfSpan); col += 1) {
+      setCell(col, "━", railGlow, false);
+    }
+    if (labelBackground && cells >= 3) {
+      if (cells >= 9 && coolT < 0.45) {
+        const bracketColor = blendColor(color, highlight, 1 - coolT / 0.45);
+        setCell(center - 2, "┫", bracketColor, true);
+        setCell(center + 2, "┣", bracketColor, true);
+      }
+      if (emberMix > 0) {
+        const letterColor = blendColor(labelBackground, highlight, emberMix);
+        setCell(center - 1, "M", letterColor, true);
+        setCell(center, "A", letterColor, true);
+        setCell(center + 1, "X", letterColor, true);
+      }
     }
   }
-  const columns = [...boundaries].sort((a, b) => a - b);
+
+  const runs: Array<{ text: string; fg: string; bold: boolean }> = [];
+  for (const cell of grid) {
+    const last = runs.at(-1);
+    if (last && last.fg === cell.fg && last.bold === cell.bold) {
+      last.text += cell.glyph;
+    } else {
+      runs.push({ text: cell.glyph, fg: cell.fg, bold: cell.bold });
+    }
+  }
+
   return (
     <Text color={color} wrap="truncate">
       {left}
-      {columns.slice(0, -1).map((column, index) => {
-        const letter = letters.get(column);
-        if (letter) return <Text key={column} bold color={letter.color}>{letter.glyph}</Text>;
-        const swept = column >= start && column < end;
-        return <Text key={column} color={swept ? highlight : color}>{(swept ? "━" : "─").repeat(columns[index + 1] - column)}</Text>;
-      })}
+      {runs.map((run, index) => (
+        <Text key={index} color={run.fg} bold={run.bold}>
+          {run.text}
+        </Text>
+      ))}
       {right}
     </Text>
   );
@@ -1147,7 +1293,13 @@ export function PromptComposer(props: PromptComposerProps) {
   const promptWidth = width ?? 80;
   const sweep = progress < 1 && promptWidth >= 6 ? progress : undefined;
   const boxedRules = boxed && width !== undefined && props.reasoningHighlight !== undefined;
-  const ruleProps = { width: promptWidth, color: modeStyle.primary, highlight: MAX_REASONING_RED[theme.appearance] };
+  const ruleProps = {
+    width: promptWidth,
+    color: modeStyle.primary,
+    highlight: MAX_REASONING_RED[theme.appearance],
+    ember: MAX_REASONING_EMBER[theme.appearance],
+    flash: MAX_REASONING_FLASH[theme.appearance],
+  };
   const markerWidth = displayWidth(marker);
   const maxPrefixWidth = lines.length > 1 ? String(lines.length).length + 3 : markerWidth;
   const borderRows = boxed ? 2 : Number(topRule) + Number(bottomRule);
@@ -1292,8 +1444,8 @@ export function PromptComposer(props: PromptComposerProps) {
         )}
       </Box>
       {boxedRules ? (
-        <ComposerRule {...ruleProps} progress={sweep === undefined ? undefined : 1 - sweep} left="└" right="┘" />
-      ) : bottomRule ? <ComposerRule {...ruleProps} progress={sweep === undefined ? undefined : 1 - sweep} /> : null}
+        <ComposerRule {...ruleProps} progress={sweep} left="└" right="┘" />
+      ) : bottomRule ? <ComposerRule {...ruleProps} progress={sweep} /> : null}
 
       <Box paddingX={1}>
         {frame === "none" && sweep !== undefined ? (
